@@ -1,48 +1,53 @@
 /*
- * PROYECTO: Robot Recolector de Canicas con Evasión de Obstáculos
- * PLACA: Arduino Uno (Cableado exacto de pines 0 al 11 + A4/A5)
- * 
- * MAPA DE CONEXIONES:
- * - Driver L298N:         ENA->0, IN1->1, IN2->2, IN3->3, IN4->4, ENB->5
- * - Bluetooth HC-05:      Pin 6 (a TXD), Pin 7 (a RXD)
- * - Ultrasonido Superior: Trig->8, Echo->9   (Detecta paredes y obstáculos altos)
- * - Ultrasonido Inferior: Trig->10, Echo->11 (Detecta canicas al ras del suelo)
- * - PCA9685 (5 Servos):   SDA->A4, SCL->A5   (Canales 0 al 4)
- * 
- * IMPORTANTE: Desconectar cables de pines 0 y 1 solo mientras se sube el código por USB.
+ * PROYECTO: Orquita - Cliente Robótico (Bahía de Caza)
+ * PLACA: Arduino UNO
+ *
+ * MAPA DE PINES:
+ * - L298N (Izq):   ENA -> ~3, IN1 -> 5,  IN2 -> 6
+ * - L298N (Der):   ENB -> ~9, IN3 -> A0, IN4 -> A1
+ * - HC-05:         TXD -> 10 (RX), RXD -> 11 (TX), STATE -> 4 (opcional)
+ * - Ultrasonido 1: TRIG -> 7, ECHO -> 8
+ * - Ultrasonido 2: TRIG -> 12, ECHO -> 13
+ * - PCA9685:       SDA -> A4, SCL -> A5, OE -> 2 (opcional), Canales 0..4 (5 servos)
  */
 
 #include <SoftwareSerial.h>
 #include <Wire.h>
 #include <Adafruit_PWMServoDriver.h>
 
-// --- 1. COMUNICACIÓN BLUETOOTH (Pines 6 y 7) ---
-SoftwareSerial bluetooth(6, 7);
+// --- 1. COMUNICACIÓN BLUETOOTH (HC-05 en pines 10 y 11) ---
+const int PIN_BT_RX = 10; // Recibe desde HC-05 TXD
+const int PIN_BT_TX = 11; // Envía hacia HC-05 RXD
+const int PIN_BT_STATE = 4; // Opcional: estado de enlace Bluetooth
+SoftwareSerial bluetooth(PIN_BT_RX, PIN_BT_TX);
 
-// --- 2. BRAZO ROBÓTICO (PCA9685 en A4 y A5) ---
-Adafruit_PWMServoDriver pca = Adafruit_PWMServoDriver();
-#define SERVOMIN  150 // Pulso mínimo (0 grados)
-#define SERVOMAX  600 // Pulso máximo (180 grados)
+// --- 2. SERVOMOTORES (PCA9685 por I2C en A4/A5) ---
+Adafruit_PWMServoDriver pca = Adafruit_PWMServoDriver(0x40);
+const int PIN_PCA_OE = 2; // Opcional: LOW habilita PWM, HIGH deshabilita
+#define SERVOMIN  150
+#define SERVOMAX  600
 
-const int SERVO_BASE    = 0; // Canal 0 - Base
-const int SERVO_HOMBRO  = 1; // Canal 1 - Hombro
-const int SERVO_CODO    = 2; // Canal 2 - Codo
-const int SERVO_MUNECA  = 3; // Canal 3 - Muñeca
-const int SERVO_PINZA   = 4; // Canal 4 - Pinza para canicas
+const int SERVO_BASE   = 0;
+const int SERVO_HOMBRO = 1;
+const int SERVO_CODO   = 2;
+const int SERVO_MUNECA = 3;
+const int SERVO_PINZA  = 4;
 
-// --- 3. MOTORES DE TRACCIÓN (DRIVER L298N en Pines 0 al 5) ---
-const int ENA = 0; // Motor Izquierdo
-const int IN1 = 1;
-const int IN2 = 2;
-const int IN3 = 3; // Motor Derecho
-const int IN4 = 4;
-const int ENB = 5;
+// --- 3. MOTORES DC (Driver L298N) ---
+const int ENA = 3;  // PWM izquierdo
+const int IN1 = 5;
+const int IN2 = 6;
+
+const int ENB = 9;  // PWM derecho
+const int IN3 = A0;
+const int IN4 = A1;
 
 // --- 4. SENSORES DE ULTRASONIDO ---
-const int TRIG_OBSTACULO = 8;  // Sensor alto (paredes/cajas)
-const int ECHO_OBSTACULO = 9;
-const int TRIG_CANICA    = 10; // Sensor bajo (al ras del suelo para canicas)
-const int ECHO_CANICA    = 11;
+const int TRIG_SENSOR_1 = 7;
+const int ECHO_SENSOR_1 = 8;
+
+const int TRIG_SENSOR_2 = 12;
+const int ECHO_SENSOR_2 = 13;
 
 // --- 5. VARIABLES DE CONTROL ---
 bool modoAutonomo = false;
@@ -50,112 +55,113 @@ unsigned long tiempoEscaneo = 0;
 bool girandoEnEscaneo = false;
 
 void setup() {
-  bluetooth.begin(9600);   
-  
+  pinMode(PIN_BT_STATE, INPUT);
+  pinMode(PIN_PCA_OE, OUTPUT);
+  digitalWrite(PIN_PCA_OE, LOW); // Habilita salidas PWM del PCA9685
+
   pinMode(ENA, OUTPUT);
   pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
-  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
   pinMode(ENB, OUTPUT);
-  
-  pinMode(TRIG_OBSTACULO, OUTPUT); pinMode(ECHO_OBSTACULO, INPUT);
-  pinMode(TRIG_CANICA, OUTPUT);    pinMode(ECHO_CANICA, INPUT);
-  
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+
+  pinMode(TRIG_SENSOR_1, OUTPUT); pinMode(ECHO_SENSOR_1, INPUT);
+  pinMode(TRIG_SENSOR_2, OUTPUT); pinMode(ECHO_SENSOR_2, INPUT);
+
+  bluetooth.begin(9600);
+
   pca.begin();
-  pca.setPWMFreq(50); // Frecuencia estándar 50 Hz
-  
+  pca.setPWMFreq(50);
+
   posicionReposo();
   detenerMotores();
 
-  bluetooth.println("--- Recolector de Canicas Listo ---");
+  bluetooth.println("ORQUITA_CLIENTE_LISTO");
 }
 
 void loop() {
-  // 1. Revisar comandos Bluetooth (Prioridad máxima)
+  // Si se pierde el estado del HC-05 (si usás el pin STATE), detiene el robot por seguridad
+  // Descomentá estas líneas solo si conectaste STATE al pin 4:
+  // if (digitalRead(PIN_BT_STATE) == LOW) {
+  //   modoAutonomo = false;
+  //   detenerMotores();
+  // }
+
   leerBluetooth();
 
-  // 2. Lógica autónoma
   if (modoAutonomo) {
-    long distObstaculo = obtenerDistancia(TRIG_OBSTACULO, ECHO_OBSTACULO);
-    delay(30); // Evita cruce de ecos entre ambos sensores
-    long distCanica = obtenerDistancia(TRIG_CANICA, ECHO_CANICA);
+    long dist1 = obtenerDistancia(TRIG_SENSOR_1, ECHO_SENSOR_1);
+    delay(30); // Reduce interferencia acústica entre ambos sensores
+    long dist2 = obtenerDistancia(TRIG_SENSOR_2, ECHO_SENSOR_2);
 
-    ejecutarLogicaCanicas(distObstaculo, distCanica);
+    ejecutarLogicaNavegacion(dist1, dist2);
   }
 }
 
-// --- CONTROL BLUETOOTH ---
 void leerBluetooth() {
   if (bluetooth.available()) {
     char comando = bluetooth.read();
-    
+
     switch (comando) {
-      case 'A': // Activar búsqueda autónoma de canicas
+      case 'A':
         modoAutonomo = true;
         girandoEnEscaneo = false;
-        bluetooth.println("BUSQUEDA_CANICAS_ON");
+        bluetooth.println("MODO_AUTONOMO_ON");
         break;
 
-      case 'M': // Parada de emergencia y vuelta a modo manual
+      case 'M':
         modoAutonomo = false;
         detenerMotores();
         bluetooth.println("MODO_MANUAL_ON");
         break;
-        
-      // Control manual
+
       case 'F': if (!modoAutonomo) avanzar(); break;
       case 'B': if (!modoAutonomo) retroceder(); break;
       case 'L': if (!modoAutonomo) girarIzquierda(); break;
       case 'R': if (!modoAutonomo) girarDerecha(); break;
       case 'S': detenerMotores(); break;
 
-      // Pinza manual
-      case 'O': moverServo(SERVO_PINZA, 0);  break;
+      case 'O': moverServo(SERVO_PINZA, 0); break;
       case 'C': moverServo(SERVO_PINZA, 85); break;
     }
   }
 }
 
-// --- LÓGICA DIFERENCIAL: OBSTÁCULOS VS. CANICAS ---
-void ejecutarLogicaCanicas(long obstaculo, long canica) {
-  
-  // 1. PRIORIDAD: EVASIÓN DE OBSTÁCULOS ALTOS (Sensor superior <= 20 cm)
-  if (obstaculo > 0 && obstaculo <= 20) {
+void ejecutarLogicaNavegacion(long dist1, long dist2) {
+  // Evasión de obstáculo cercano en Sensor 1
+  if (dist1 > 0 && dist1 <= 20) {
     girandoEnEscaneo = false;
-    bluetooth.println("OBSTACULO_EVADIENDO");
+    bluetooth.println("EVADIENDO_OBSTACULO");
     retroceder();
     delay(250);
-    girarIzquierda(); // Esquiva hacia un lado
+    girarIzquierda();
     delay(350);
     detenerMotores();
     return;
   }
 
-  // 2. AGARRE DE CANICA: Sensor inferior detecta algo a <= 6 cm (y arriba está libre)
-  if (canica > 0 && canica <= 6) {
+  // Detección cercana en Sensor 2 (ajustá el umbral según tu diseño)
+  if (dist2 > 0 && dist2 <= 6) {
     detenerMotores();
-    bluetooth.println("CANICA_ENCONTRADA_AGARRANDO"); 
-    
-    rutinaAgarreCanica();
-
-    bluetooth.println("CANICA_GUARDADA");
-    modoAutonomo = false; // Cambia a manual tras guardar (borra esta línea si quieres que siga buscando)
+    bluetooth.println("OBJETIVO_CERCANO");
+    rutinaCaptura();
+    bluetooth.println("CAPTURA_ENVIADA");
+    modoAutonomo = false;
     return;
   }
 
-  // 3. APROXIMACIÓN A LA CANICA: Sensor inferior la ve entre 7 y 35 cm
-  if (canica > 6 && canica <= 35) {
+  // Aproximación si el Sensor 2 detecta objetivo en rango medio
+  if (dist2 > 6 && dist2 <= 35) {
     girandoEnEscaneo = false;
     avanzar();
-  } 
-  // 4. BÚSQUEDA: No ve canicas ni obstáculos cerca -> Gira en pulsos cortos
+  }
+  // Búsqueda en pulsos cortos
   else {
     unsigned long ahora = millis();
     if (!girandoEnEscaneo && (ahora - tiempoEscaneo >= 150)) {
       tiempoEscaneo = ahora;
       girandoEnEscaneo = true;
       girarDerecha();
-    } 
-    else if (girandoEnEscaneo && (ahora - tiempoEscaneo >= 80)) {
+    } else if (girandoEnEscaneo && (ahora - tiempoEscaneo >= 80)) {
       tiempoEscaneo = ahora;
       girandoEnEscaneo = false;
       detenerMotores();
@@ -163,36 +169,30 @@ void ejecutarLogicaCanicas(long obstaculo, long canica) {
   }
 }
 
-// --- SECUENCIA DEL BRAZO PARA RECOGER LA CANICA ---
-void rutinaAgarreCanica() {
-  moverServo(SERVO_PINZA, 0);     // Abre pinza
-  moverServo(SERVO_BASE, 90);     // Centra base
+void rutinaCaptura() {
+  moverServo(SERVO_PINZA, 0);
+  moverServo(SERVO_BASE, 90);
   delay(500);
 
-  // Baja hacia el suelo donde está la canica
   moverServo(SERVO_CODO, 150);
-  moverServo(SERVO_HOMBRO, 125);  // Ajustar este ángulo según altura de la canica
+  moverServo(SERVO_HOMBRO, 125);
   moverServo(SERVO_MUNECA, 120);
   delay(800);
 
-  // Cierra pinza para sujetar la canica (ajustar ángulo según diámetro de la canica)
   moverServo(SERVO_PINZA, 90);
   delay(600);
 
-  // Levanta la canica
   moverServo(SERVO_HOMBRO, 45);
   delay(500);
   moverServo(SERVO_CODO, 90);
   moverServo(SERVO_MUNECA, 90);
   delay(600);
 
-  // Gira hacia el depósito trasero y suelta
   moverServo(SERVO_BASE, 180);
   delay(800);
   moverServo(SERVO_PINZA, 0);
   delay(500);
 
-  // Vuelve a posición inicial
   posicionReposo();
   delay(600);
 }
@@ -205,44 +205,43 @@ void posicionReposo() {
   moverServo(SERVO_PINZA, 0);
 }
 
-// --- FUNCIONES DE MOTORES (PINES 0 AL 5) ---
 void avanzar() {
   digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
   digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
-  digitalWrite(ENA, HIGH);
-  analogWrite(ENB, 255);
+  analogWrite(ENA, 220);
+  analogWrite(ENB, 220);
 }
 
 void retroceder() {
   digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
   digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
-  digitalWrite(ENA, HIGH);
-  analogWrite(ENB, 255);
+  analogWrite(ENA, 220);
+  analogWrite(ENB, 220);
 }
 
 void girarIzquierda() {
   digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
   digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
-  digitalWrite(ENA, HIGH);
-  analogWrite(ENB, 255);
+  analogWrite(ENA, 200);
+  analogWrite(ENB, 200);
 }
 
 void girarDerecha() {
   digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
   digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
-  digitalWrite(ENA, HIGH);
-  analogWrite(ENB, 255);
+  analogWrite(ENA, 200);
+  analogWrite(ENB, 200);
 }
 
 void detenerMotores() {
   digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
   digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
-  digitalWrite(ENA, LOW);
+  analogWrite(ENA, 0);
   analogWrite(ENB, 0);
 }
 
-// --- FUNCIONES AUXILIARES ---
 void moverServo(int canal, int grados) {
+  grados = constrain(grados, 0, 180);
   int pulso = map(grados, 0, 180, SERVOMIN, SERVOMAX);
   pca.setPWM(canal, 0, pulso);
 }
@@ -251,7 +250,7 @@ long obtenerDistancia(int pinTrig, int pinEcho) {
   digitalWrite(pinTrig, LOW);  delayMicroseconds(2);
   digitalWrite(pinTrig, HIGH); delayMicroseconds(10);
   digitalWrite(pinTrig, LOW);
-  
+
   long duracion = pulseIn(pinEcho, HIGH, 25000);
   if (duracion == 0) return 0;
   return duracion * 0.034 / 2;
