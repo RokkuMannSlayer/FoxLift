@@ -1,28 +1,46 @@
 package com.mycompany.foxlift;
 
-import javax.swing.*;
-import javax.swing.table.DefaultTableModel;
-import java.awt.*;
+import java.awt.BorderLayout;
+import java.awt.FlowLayout;
+import java.awt.GridLayout;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.Locale;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Locale;
+import javax.swing.BorderFactory;
+import javax.swing.JButton;
+import javax.swing.JComboBox;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JTable;
+import javax.swing.JTextArea;
+import javax.swing.SwingUtilities;
+import javax.swing.table.DefaultTableModel;
 
 public class InterfazServidor extends JFrame {
 
     private static final int PUERTO = 5000;
+    private static final DateTimeFormatter FORMATO_FECHA = DateTimeFormatter.ofPattern("dd/MM/yyyy");
+    private static final DateTimeFormatter FORMATO_HORA = DateTimeFormatter.ofPattern("HH:mm:ss");
 
     private final SimuladorSensor simulador;
     private final RegistroObjeto registro;
     private final ClasificadorCanica clasificador;
+    private final LectorBluetooth lectorBluetooth = new LectorBluetooth();
+
+    private final Object lockPersistencia = new Object();
 
     private ServerSocket servidorSocket;
-
     private volatile boolean servidorActivo;
-
-    private boolean modoEscapeActivo;
+    private volatile boolean modoEscapeActivo;
 
     // =====================================================
     // COMPONENTES DE INTERFAZ
@@ -32,144 +50,142 @@ public class InterfazServidor extends JFrame {
     private JLabel lblEstadoSensor;
     private JLabel lblDistancia;
     private JLabel lblTotal;
+    private JLabel lblEstadoBluetooth;
 
     private JTable tablaObjetos;
-
     private DefaultTableModel modeloTabla;
-
     private JTextArea areaLog;
 
     private JButton btnSimular;
     private JButton btnLimpiar;
-    
-    private JComboBox<String> comboPuertosBluetooth;
 
+    private JComboBox<String> comboPuertosBluetooth;
     private JButton btnBuscarBluetooth;
     private JButton btnConectarBluetooth;
     private JButton btnDesconectarBluetooth;
-
     private JButton btnEncenderArduino;
     private JButton btnApagarArduino;
-
-    private JLabel lblEstadoBluetooth;
-
-    private final LectorBluetooth lectorBluetooth = new LectorBluetooth();
 
     // =====================================================
     // CONSTRUCTOR
     // =====================================================
 
     public InterfazServidor() {
-
-        simulador = new SimuladorSensor();
-
-        registro = new RegistroObjeto();
-
-        /*
-         * La red se carga o entrena al iniciar.
-         */
-        clasificador = new ClasificadorCanica();
-
-        modoEscapeActivo = false;
+        this.simulador = new SimuladorSensor();
+        this.registro = new RegistroObjeto();
+        this.clasificador = new ClasificadorCanica();
+        this.modoEscapeActivo = false;
 
         configurarVentana();
-
         crearInterfaz();
-
         actualizarCantidadDesdeArchivo();
     }
-    
+
+    // =====================================================
+    // CONFIGURAR VENTANA Y PANELES
+    // =====================================================
+
+    private void configurarVentana() {
+        setTitle("FoxLift - Servidor Orquita");
+        setSize(900, 650);
+        setLocationRelativeTo(null);
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setLayout(new BorderLayout(10, 10));
+    }
+
     private JPanel crearPanelBluetooth() {
-
         JPanel panel = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 8));
-
         panel.setBorder(BorderFactory.createTitledBorder("Control Bluetooth - Arduino"));
 
         comboPuertosBluetooth = new JComboBox<>();
-
         btnBuscarBluetooth = new JButton("Buscar puertos");
         btnConectarBluetooth = new JButton("Conectar");
         btnDesconectarBluetooth = new JButton("Desconectar");
-
         btnEncenderArduino = new JButton("Encender modo autónomo");
         btnApagarArduino = new JButton("Apagar modo autónomo");
-
         lblEstadoBluetooth = new JLabel("Bluetooth: desconectado");
 
         btnBuscarBluetooth.addActionListener(e -> buscarPuertosBluetooth());
-
         btnConectarBluetooth.addActionListener(e -> conectarBluetooth());
-
         btnDesconectarBluetooth.addActionListener(e -> desconectarBluetooth());
-
-        btnEncenderArduino.addActionListener(e -> {
-
-            if (lectorBluetooth.enviar("A")) {
-
-                agregarLog("Comando A enviado al Arduino.");
-
-            } else {
-
-                agregarLog("Error enviando comando A.");
-            }
-        });
-
-        btnApagarArduino.addActionListener(e -> {
-
-            if (lectorBluetooth.enviar("M")) {
-
-                agregarLog("Comando M enviado al Arduino.");
-
-            } else {
-
-                agregarLog("Error enviando comando M.");
-            }
-        });
+        btnEncenderArduino.addActionListener(e -> enviarComandoArduino("A"));
+        btnApagarArduino.addActionListener(e -> enviarComandoArduino("M"));
 
         panel.add(new JLabel("Puerto:"));
         panel.add(comboPuertosBluetooth);
         panel.add(btnBuscarBluetooth);
         panel.add(btnConectarBluetooth);
         panel.add(btnDesconectarBluetooth);
-
         panel.add(btnEncenderArduino);
         panel.add(btnApagarArduino);
         panel.add(lblEstadoBluetooth);
 
-        btnDesconectarBluetooth.setEnabled(false);
-        btnEncenderArduino.setEnabled(false);
-        btnApagarArduino.setEnabled(false);
-
+        establecerEstadoControlesBluetooth(false);
         buscarPuertosBluetooth();
 
         return panel;
     }
 
-    // =====================================================
-    // CONFIGURAR VENTANA
-    // =====================================================
+    private void crearInterfaz() {
+        JPanel panelSuperior = new JPanel(new GridLayout(2, 2, 10, 5));
+        lblEstadoServidor = new JLabel("Servidor: detenido");
+        lblEstadoSensor = new JLabel("Sensor: esperando");
+        lblDistancia = new JLabel("Distancia: -- cm");
+        lblTotal = new JLabel("Registros: 0");
 
-    private void configurarVentana() {
+        panelSuperior.add(lblEstadoServidor);
+        panelSuperior.add(lblEstadoSensor);
+        panelSuperior.add(lblDistancia);
+        panelSuperior.add(lblTotal);
+        add(panelSuperior, BorderLayout.NORTH);
 
-        setTitle("FoxLift - Servidor Orquita");
+        modeloTabla = new DefaultTableModel(
+                new Object[]{"ID", "Fecha", "Hora", "Distancia", "Clasificación"}, 0) {
+            @Override
+            public boolean isCellEditable(int row, int column) {
+                return false;
+            }
+        };
 
-        setSize(900, 650);
+        tablaObjetos = new JTable(modeloTabla);
+        add(new JScrollPane(tablaObjetos), BorderLayout.CENTER);
 
-        setLocationRelativeTo(null);
+        areaLog = new JTextArea();
+        areaLog.setEditable(false);
+        areaLog.setRows(8);
+        JScrollPane scrollLog = new JScrollPane(areaLog);
 
-        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        btnSimular = new JButton("Simular detección");
+        btnLimpiar = new JButton("Limpiar tabla");
 
-        setLayout(new BorderLayout(10, 10));
+        btnSimular.addActionListener(e -> {
+            agregarLog("Solicitando medición al sensor...");
+            simulador.enviarMedicion();
+        });
+
+        btnLimpiar.addActionListener(e -> {
+            modeloTabla.setRowCount(0);
+            agregarLog("Tabla limpiada.");
+        });
+
+        JPanel panelBotones = new JPanel(new FlowLayout(FlowLayout.CENTER));
+        panelBotones.add(btnSimular);
+        panelBotones.add(btnLimpiar);
+
+        JPanel panelSur = new JPanel(new BorderLayout());
+        panelSur.add(crearPanelBluetooth(), BorderLayout.NORTH);
+        panelSur.add(scrollLog, BorderLayout.CENTER);
+        panelSur.add(panelBotones, BorderLayout.SOUTH);
+
+        add(panelSur, BorderLayout.SOUTH);
     }
 
     // =====================================================
-    // CREAR INTERFAZ
+    // CONTROL BLUETOOTH
     // =====================================================
-    
+
     private void buscarPuertosBluetooth() {
-
         comboPuertosBluetooth.removeAllItems();
-
         List<String> puertos = LectorBluetooth.detectarPuertos();
 
         for (String puerto : puertos) {
@@ -184,591 +200,323 @@ public class InterfazServidor extends JFrame {
     }
 
     private void conectarBluetooth() {
-
         String seleccionado = (String) comboPuertosBluetooth.getSelectedItem();
 
-        if (seleccionado == null) {
+        if (seleccionado == null || seleccionado.isBlank()) {
             agregarLog("Seleccioná un puerto Bluetooth.");
-        return;
+            return;
         }
 
-        // El elemento tiene el formato: COM6 - Nombre del dispositivo.
         String nombrePuerto = seleccionado.split(" - ")[0].trim();
 
-        boolean resultado = lectorBluetooth.iniciar(nombrePuerto, mensaje -> {
+        boolean iniciado = lectorBluetooth.iniciar(
+                nombrePuerto,
+                this::procesarMensajeBluetooth,
+                this::procesarEstadoBluetooth
+        );
 
-            agregarLog("BLUETOOTH RECIBIDO: [" + mensaje + "]");
-
-            if (mensaje.equals("MODO_AUTONOMO:ACTIVADO")) {
-
-                SwingUtilities.invokeLater(() -> {
-                    lblEstadoBluetooth.setText(
-                        "Arduino: modo autónomo ACTIVADO"
-                    );
-                });
-
-            } else if (mensaje.equals("MODO_AUTONOMO:DESACTIVADO")) {
-
-                SwingUtilities.invokeLater(() -> {
-                    lblEstadoBluetooth.setText("Arduino: modo autónomo DESACTIVADO");
-                });
-
-            } else if (mensaje.startsWith("OBJETO:")) {
-
-                procesarLecturaBluetooth(mensaje);
-            }
-        });
-
-        if (resultado) {
-
-            lblEstadoBluetooth.setText("Bluetooth: conectado (" + nombrePuerto + ")");
-
-            btnBuscarBluetooth.setEnabled(false);
-            btnConectarBluetooth.setEnabled(false);
-            btnDesconectarBluetooth.setEnabled(true);
-
-            btnEncenderArduino.setEnabled(true);
-            btnApagarArduino.setEnabled(true);
-
-            agregarLog("Conectado correctamente al Arduino por Bluetooth.");
-
+        if (iniciado) {
+            establecerEstadoControlesBluetooth(true);
+            actualizarEstadoBluetooth("Bluetooth: conectado (" + nombrePuerto + ")");
+            agregarLog("Conectado correctamente al Arduino en " + nombrePuerto + ".");
         } else {
-
-            agregarLog("No se pudo conectar al puerto " + nombrePuerto);
+            establecerEstadoControlesBluetooth(false);
+            agregarLog("No se pudo conectar al puerto " + nombrePuerto + ".");
             JOptionPane.showMessageDialog(
-                this,
-                "No se pudo abrir el puerto Bluetooth.\nVerificá que esté emparejado y que ningún otro programa lo esté utilizando.",
-                "Error Bluetooth",
-                JOptionPane.ERROR_MESSAGE
+                    this,
+                    "No se pudo abrir el puerto Bluetooth.\nVerificá que esté emparejado y que ningún otro programa lo use.",
+                    "Error Bluetooth",
+                    JOptionPane.ERROR_MESSAGE
             );
         }
     }
-    
-    // =====================================================
-// PROCESAR LECTURA DEL SENSOR BLUETOOTH
-// =====================================================
 
-    private void procesarLecturaBluetooth(String mensaje) {
+    private void procesarMensajeBluetooth(String mensaje) {
+        agregarLog("BLUETOOTH RECIBIDO: [" + mensaje + "]");
 
-        try {
-
-            String valor = mensaje.substring(
-                "OBJETO:".length()).trim();
-
-            double distancia = Double.parseDouble(valor);
-
-            if (!Double.isFinite(distancia) || distancia < 3.0 || distancia > 20.0) {
-
-                agregarLog("Lectura descartada: fuera de rango.");
-                return;
-        }
-
-        agregarLog("Procesando lectura del HC-SR04...");
-
-            actualizarDistancia(distancia);
-
-            actualizarEstadoSensor("Sensor Bluetooth: objeto detectado" );
-
-            registrarObjeto(distancia, "SIN CLASIFICAR");
-
-        } catch (Exception e) {
-
-            agregarLog("Error procesando lectura Bluetooth: " + e.getMessage());
+        if ("MODO_AUTONOMO_ON".equals(mensaje) || "MODO_AUTONOMO:ACTIVADO".equals(mensaje)) {
+            actualizarEstadoBluetooth("Arduino: modo autónomo ACTIVADO");
+        } else if ("MODO_MANUAL_ON".equals(mensaje) || "MODO_AUTONOMO:DESACTIVADO".equals(mensaje)) {
+            actualizarEstadoBluetooth("Arduino: modo autónomo DESACTIVADO");
+        } else if (mensaje.startsWith("OBJETO:")) {
+            procesarLecturaBluetooth(mensaje);
         }
     }
 
+    private void procesarEstadoBluetooth(String estado) {
+        SwingUtilities.invokeLater(() -> {
+            if (estado.startsWith("DESCONECTADO_INESPERADO")) {
+                establecerEstadoControlesBluetooth(false);
+                lblEstadoBluetooth.setText("Bluetooth: desconexión inesperada");
+                agregarLog("ALERTA: Se perdió la conexión Bluetooth con el robot (" + estado + ").");
+            } else if ("DESCONECTADO".equals(estado)) {
+                establecerEstadoControlesBluetooth(false);
+                lblEstadoBluetooth.setText("Bluetooth: desconectado");
+            }
+        });
+    }
+
     private void desconectarBluetooth() {
-
         lectorBluetooth.detener();
-
-        btnBuscarBluetooth.setEnabled(true);
-        btnConectarBluetooth.setEnabled(true);
-        btnDesconectarBluetooth.setEnabled(false);
-
-        btnEncenderArduino.setEnabled(false);
-        btnApagarArduino.setEnabled(false);
-
-        lblEstadoBluetooth.setText("Bluetooth: desconectado");
-
+        establecerEstadoControlesBluetooth(false);
+        actualizarEstadoBluetooth("Bluetooth: desconectado");
         agregarLog("Conexión Bluetooth cerrada.");
     }
 
     private void enviarComandoArduino(String comando) {
-
         if (!lectorBluetooth.estaConectado()) {
             agregarLog("No hay conexión Bluetooth con Arduino.");
             return;
         }
 
         if (lectorBluetooth.enviar(comando)) {
-
             if ("A".equals(comando)) {
-                agregarLog("Comando enviado: activar modo autónomo.");
+                agregarLog("Comando A enviado (activar modo autónomo).");
             } else if ("M".equals(comando)) {
-                agregarLog("Comando enviado: desactivar modo autónomo.");
+                agregarLog("Comando M enviado (desactivar modo autónomo).");
+            } else {
+                agregarLog("Comando '" + comando + "' enviado al Arduino.");
             }
-
         } else {
-            agregarLog("No se pudo enviar el comando al Arduino.");
+            agregarLog("Error enviando comando '" + comando + "' al Arduino.");
         }
     }
 
-    private void actualizarEstadoBluetooth(String texto) {
-
+    private void establecerEstadoControlesBluetooth(boolean conectado) {
         SwingUtilities.invokeLater(() -> {
-            lblEstadoBluetooth.setText(texto);
+            btnBuscarBluetooth.setEnabled(!conectado);
+            btnConectarBluetooth.setEnabled(!conectado);
+            btnDesconectarBluetooth.setEnabled(conectado);
+            btnEncenderArduino.setEnabled(conectado);
+            btnApagarArduino.setEnabled(conectado);
         });
     }
 
-    private void crearInterfaz() {
+    private void procesarLecturaBluetooth(String mensaje) {
+        try {
+            String valor = mensaje.substring("OBJETO:".length()).trim();
+            double distancia = Double.parseDouble(valor);
 
-        // -------------------------------------------------
-        // PANEL SUPERIOR
-        // -------------------------------------------------
-
-        JPanel panelSuperior = new JPanel(new GridLayout(2, 2, 10, 5));
-
-        lblEstadoServidor = new JLabel("Servidor: detenido");
-
-        lblEstadoSensor = new JLabel("Sensor: esperando");
-
-        lblDistancia = new JLabel("Distancia: -- cm");
-
-        lblTotal = new JLabel("Registros: 0");
-
-        panelSuperior.add(lblEstadoServidor);
-
-        panelSuperior.add(lblEstadoSensor);
-
-        panelSuperior.add(lblDistancia);
-
-        panelSuperior.add(lblTotal);
-
-        add(panelSuperior, BorderLayout.NORTH);
-
-        // -------------------------------------------------
-        // TABLA
-        // -------------------------------------------------
-
-        modeloTabla = new DefaultTableModel(new Object[]{"ID", "Fecha", "Hora", "Distancia", "Clasificación"}, 0) {
-
-            @Override
-            public boolean isCellEditable(int row,int column) {
-
-                return false;
+            if (!Double.isFinite(distancia) || distancia < 3.0 || distancia > 35.0) {
+                agregarLog("Lectura Bluetooth descartada por rango: " + distancia);
+                return;
             }
-        };
 
-        tablaObjetos = new JTable(modeloTabla);
+            actualizarDistancia(distancia);
+            actualizarEstadoSensor("Sensor Bluetooth: lectura recibida");
+            agregarLog(String.format(Locale.US, "Lectura Bluetooth recibida: %.2f cm", distancia));
 
-        JScrollPane scrollTabla = new JScrollPane(tablaObjetos);
-
-        add(scrollTabla, BorderLayout.CENTER);
-
-        // -------------------------------------------------
-        // LOG
-        // -------------------------------------------------
-
-        areaLog = new JTextArea();
-
-        areaLog.setEditable(false);
-
-        areaLog.setRows(8);
-
-        JScrollPane scrollLog = new JScrollPane(areaLog);
-
-        // -------------------------------------------------
-        // BOTONES
-        // -------------------------------------------------
-
-        btnSimular = new JButton("Simular detección");
-
-        btnLimpiar = new JButton("Limpiar tabla");
-
-        btnSimular.addActionListener(e -> {
-
-            agregarLog("Solicitando medición al sensor...");
-
-            simulador.enviarMedicion();
-        });
-
-        btnLimpiar.addActionListener(e -> {
-
-            modeloTabla.setRowCount(0);
-
-            agregarLog("Tabla limpiada.");
-        });
-
-        JPanel panelBotones = new JPanel(new FlowLayout(FlowLayout.CENTER));
-
-        panelBotones.add(btnSimular);
-
-        panelBotones.add(btnLimpiar);
-
-        JPanel panelSur = new JPanel(new BorderLayout());
-
-        panelSur.add(crearPanelBluetooth(), BorderLayout.NORTH);
-
-        panelSur.add(scrollLog, BorderLayout.CENTER);
-
-        panelSur.add(panelBotones, BorderLayout.SOUTH);
-
-        add(panelSur, BorderLayout.SOUTH);
+        } catch (Exception e) {
+            agregarLog("Error procesando lectura Bluetooth: " + e.getMessage());
+        }
     }
 
     // =====================================================
-    // INICIAR SERVIDOR
+    // SERVIDOR TCP Y MEDICIONES
     // =====================================================
 
     public void iniciarServidor() {
-
         if (servidorActivo) {
             return;
         }
 
         servidorActivo = true;
-
-        Thread hiloServidor = new Thread(() -> ejecutarServidor(), "Servidor-TCP");
-
+        Thread hiloServidor = new Thread(this::ejecutarServidor, "Servidor-TCP");
         hiloServidor.start();
     }
 
     private void ejecutarServidor() {
-
         try {
-
             servidorSocket = new ServerSocket(PUERTO);
-
-            agregarLog("Servidor TCP iniciado.");
-
-            agregarLog("Puerto: " + PUERTO);
-
+            agregarLog("Servidor TCP iniciado en puerto " + PUERTO + ".");
             actualizarEstadoServidor("Servidor: activo");
 
             while (servidorActivo) {
-
                 Socket socket = servidorSocket.accept();
+                agregarLog("Cliente conectado: " + socket.getInetAddress());
 
-                agregarLog("Sensor conectado: " + socket.getInetAddress());
-
-                Thread hiloCliente = new Thread(() -> atenderCliente(socket), "Cliente-Sensor");
-
+                Thread hiloCliente = new Thread(() -> atenderCliente(socket), "Cliente-Orquita");
                 hiloCliente.start();
             }
-
         } catch (Exception e) {
-
             if (servidorActivo) {
-
                 agregarLog("Error del servidor: " + e.getMessage());
             }
         }
     }
 
-    // =====================================================
-    // ATENDER CLIENTE
-    // =====================================================
-
     private void atenderCliente(Socket socket) {
-
-        try (BufferedReader entrada = new BufferedReader(new InputStreamReader(socket.getInputStream()))) {
+        try (BufferedReader entrada = new BufferedReader(
+                new InputStreamReader(socket.getInputStream()))) {
 
             String mensaje;
-
-            while ((mensaje = entrada.readLine())!= null) {
-
+            while ((mensaje = entrada.readLine()) != null) {
                 procesarMedicion(mensaje);
             }
-
         } catch (Exception e) {
-
-            agregarLog("Error atendiendo sensor: "+ e.getMessage());
-
+            agregarLog("Error atendiendo cliente: " + e.getMessage());
         } finally {
-
             try {
                 socket.close();
             } catch (Exception ignored) {
             }
-
-            agregarLog("Sensor desconectado.");
-
+            agregarLog("Cliente desconectado.");
             actualizarEstadoSensor("Sensor: desconectado");
         }
     }
 
-    // =====================================================
-    // PROCESAR MEDICIÓN
-    // =====================================================
-
-    private void procesarMedicion(
-            String mensaje) {
-
-        if (mensaje == null) {
-            return;
-        }
-
-        if (!mensaje.startsWith("DISTANCIA:")) {
-
-            agregarLog("Mensaje desconocido recibido.");
-
+    private void procesarMedicion(String mensaje) {
+        if (mensaje == null || !mensaje.startsWith("DISTANCIA:")) {
+            agregarLog("Mensaje desconocido o vacío recibido.");
             return;
         }
 
         try {
-
-            /*
-             * Formato:
-             *
-             * DISTANCIA:13.72;
-             * DIAMETRO:18.42;
-             * PESO:5.37;
-             * REDONDEZ:0.981;
-             * DENSIDAD:0.947
-             */
-
             String[] partes = mensaje.split(";");
-
             if (partes.length < 5) {
-
-                throw new Exception("Mensaje incompleto.");
+                throw new IllegalArgumentException("Mensaje incompleto.");
             }
 
-            double distancia = Double.parseDouble(partes[0].split(":")[1]);
+            double distancia = Double.parseDouble(partes[0].split(":")[1].trim());
+            double diametro = Double.parseDouble(partes[1].split(":")[1].trim());
+            double peso = Double.parseDouble(partes[2].split(":")[1].trim());
+            double redondez = Double.parseDouble(partes[3].split(":")[1].trim());
+            double densidad = Double.parseDouble(partes[4].split(":")[1].trim());
 
-            double diametro = Double.parseDouble(partes[1].split(":")[1]);
-
-            double peso = Double.parseDouble(partes[2].split(":")[1]);
-
-            double redondez = Double.parseDouble(partes[3].split(":")[1]);
-
-            double densidad = Double.parseDouble(partes[4].split(":")[1]);
+            if (!Double.isFinite(distancia) || !Double.isFinite(diametro)
+                    || !Double.isFinite(peso) || !Double.isFinite(redondez)
+                    || !Double.isFinite(densidad)) {
+                throw new IllegalArgumentException("Valores numéricos inválidos.");
+            }
 
             actualizarDistancia(distancia);
-
             actualizarEstadoSensor("Sensor: medición recibida");
-
             agregarLog(String.format(Locale.US, "Medición recibida: %.2f cm", distancia));
 
-            // -------------------------------------------------
-            // DETECCIÓN
-            // -------------------------------------------------
-
-            if (sensorHayObjeto(distancia)) {
-
-                agregarLog("DISTANCIA DENTRO DEL RANGO " + "DE DETECCIÓN.");
-
-                // -------------------------------------------------
-                // CARACTERÍSTICAS
-                // -------------------------------------------------
+            if (distancia <= simulador.getDistanciaDeteccion()) {
+                agregarLog("DISTANCIA DENTRO DEL RANGO DE DETECCIÓN.");
 
                 CaracteristicasObjeto objeto = new CaracteristicasObjeto(diametro, peso, redondez, densidad);
-
-                agregarLog("Características del objeto:");
-
-                agregarLog(objeto.toString());
-
-                // -------------------------------------------------
-                // RED NEURONAL
-                // -------------------------------------------------
+                agregarLog("Características del objeto: " + objeto);
 
                 String clasificacion = clasificador.clasificar(objeto);
-
                 double[] salida = clasificador.obtenerSalida(objeto);
 
-                agregarLog("RED NEURONAL:");
-
-                agregarLog(String.format(Locale.US, "CANICA: %.4f", salida[0]));
-
-                agregarLog(String.format(Locale.US, "NO CANICA: %.4f", salida[1]));
-
-                agregarLog("CLASIFICACIÓN: " + clasificacion);
-
-                // -------------------------------------------------
-                // GUARDAR CAPTURA
-                // -------------------------------------------------
+                agregarLog(String.format(
+                        Locale.US,
+                        "RED NEURONAL -> CANICA: %.4f | NO CANICA: %.4f | CLASIFICACIÓN: %s",
+                        salida[0], salida[1], clasificacion
+                ));
 
                 registrarObjeto(distancia, clasificacion);
-
             } else {
-
-                agregarLog("No se detectó ningún objeto.");
+                agregarLog("No se detectó ningún objeto dentro del rango.");
             }
 
         } catch (Exception e) {
-
             agregarLog("ERROR procesando medición: " + e.getMessage());
         }
     }
 
     // =====================================================
-    // DETECTAR OBJETO
-    // =====================================================
-
-    private boolean sensorHayObjeto(double distancia) {
-
-        return distancia <= simulador.getDistanciaDeteccion();
-    }
-
-    // =====================================================
-    // REGISTRAR OBJETO
+    // PERSISTENCIA Y MODO ESCAPE
     // =====================================================
 
     private void registrarObjeto(double distancia, String clasificacion) {
+        synchronized (lockPersistencia) {
+            try {
+                agregarLog("Registrando captura en estomago.txt...");
+                int id = registro.guardarObjeto(distancia, clasificacion);
 
-        try {
+                agregarLog("Registro guardado. ID: " + id + " | Clasificación: " + clasificacion);
+                agregarFila(id, distancia, clasificacion);
+                actualizarCantidadDesdeArchivo();
 
-            agregarLog("Registrando lectura del sensor...");
-
-            int id = registro.guardarObjeto(distancia, clasificacion);
-
-            agregarLog("Registro guardado correctamente.");
-            agregarLog("ID asignado: " + id);
-
-            agregarLog(String.format(Locale.US, "Distancia registrada: %.2f cm", distancia));
-
-            agregarLog("Clasificación: " + clasificacion);
-            agregarLog("Archivo: estomago.txt");
-
-            agregarFila(id, distancia, clasificacion);
-
-            actualizarCantidadDesdeArchivo();
-
-        } catch (Exception e) {
-
-            agregarLog("ERROR guardando lectura: " + e.getMessage());
+            } catch (Exception e) {
+                agregarLog("ERROR guardando lectura: " + e.getMessage());
+            }
         }
     }
 
-    // =====================================================
-    // AGREGAR FILA
-    // =====================================================
-
     private void agregarFila(int id, double distancia, String clasificacion) {
+        String fecha = LocalDate.now().format(FORMATO_FECHA);
+        String hora = LocalTime.now().format(FORMATO_HORA);
 
-        String fecha = java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy"));
-
-        String hora = java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"));
-
-        SwingUtilities.invokeLater(() -> {
-
-            modeloTabla.addRow(new Object[]{
+        SwingUtilities.invokeLater(() -> modeloTabla.addRow(new Object[]{
                 id,
                 fecha,
                 hora,
                 String.format(Locale.US, "%.2f cm", distancia),
                 clasificacion
-            });
-        });
+        }));
     }
-
-    // =====================================================
-    // ACTUALIZAR CANTIDAD
-    // =====================================================
 
     private void actualizarCantidadDesdeArchivo() {
+        int cantidad;
+        synchronized (lockPersistencia) {
+            cantidad = registro.contarRegistros();
+        }
 
-        int cantidad = registro.contarRegistros();
-
-        SwingUtilities.invokeLater(() -> {
-
-            lblTotal.setText("Registros: " + cantidad);
-        });
+        SwingUtilities.invokeLater(() -> lblTotal.setText("Registros: " + cantidad));
     }
-
-    // =====================================================
-    // MODO ESCAPE
-    // =====================================================
 
     public void modoEscape() {
+        if (modoEscapeActivo) {
+            return;
+        }
+        modoEscapeActivo = true;
 
         SwingUtilities.invokeLater(() -> {
+            agregarLog("=================================");
+            agregarLog("MODO ESCAPE DISPONIBLE (3 registros en estomago.txt)");
+            agregarLog("=================================");
 
-            if (modoEscapeActivo) {
-                return;
-            }
-
-            modoEscapeActivo = true;
-
-            agregarLog("================================");
-
-            agregarLog("MODO ESCAPE DISPONIBLE");
-
-            agregarLog("El Auditor detectó " + "3 registros válidos.");
-
-            agregarLog("================================");
-
-            JOptionPane.showMessageDialog(this, "¡ATENCIÓN!\n\n" + "El Auditor detectó " + "3 registros válidos " + "en estomago.txt.\n\n" + "PUEDE ACTIVARSE EL " + "MODO ESCAPE.", "Modo Escape", JOptionPane.WARNING_MESSAGE);
+            JOptionPane.showMessageDialog(
+                    this,
+                    "¡ATENCIÓN!\n\nSe detectaron 3 registros válidos en estomago.txt.\nPUEDE ACTIVARSE EL MODO ESCAPE.",
+                    "Modo Escape",
+                    JOptionPane.WARNING_MESSAGE
+            );
         });
     }
 
     // =====================================================
-    // LOG
+    // HELPERS DE INTERFAZ Y CIERRE
     // =====================================================
 
     public void agregarLog(String mensaje) {
-
         SwingUtilities.invokeLater(() -> {
-
             areaLog.append(mensaje + "\n");
-
             areaLog.setCaretPosition(areaLog.getDocument().getLength());
         });
     }
 
-    // =====================================================
-    // ACTUALIZAR ESTADO SERVIDOR
-    // =====================================================
-
     private void actualizarEstadoServidor(String texto) {
-
-        SwingUtilities.invokeLater(() -> {
-
-            lblEstadoServidor.setText(texto);
-        });
+        SwingUtilities.invokeLater(() -> lblEstadoServidor.setText(texto));
     }
-
-    // =====================================================
-    // ACTUALIZAR ESTADO SENSOR
-    // =====================================================
 
     private void actualizarEstadoSensor(String texto) {
-
-        SwingUtilities.invokeLater(() -> {
-
-            lblEstadoSensor.setText(texto);
-        });
+        SwingUtilities.invokeLater(() -> lblEstadoSensor.setText(texto));
     }
-
-    // =====================================================
-    // ACTUALIZAR DISTANCIA
-    // =====================================================
 
     private void actualizarDistancia(double distancia) {
-
-        SwingUtilities.invokeLater(() -> {
-
-            lblDistancia.setText(String.format(Locale.US, "Distancia: %.2f cm", distancia));
-        });
+        SwingUtilities.invokeLater(() ->
+                lblDistancia.setText(String.format(Locale.US, "Distancia: %.2f cm", distancia)));
     }
 
-    // =====================================================
-    // CERRAR SERVIDOR
-    // =====================================================
+    private void actualizarEstadoBluetooth(String texto) {
+        SwingUtilities.invokeLater(() -> lblEstadoBluetooth.setText(texto));
+    }
 
     public void detenerServidor() {
-
         servidorActivo = false;
         lectorBluetooth.detener();
 
         try {
-
-            if (servidorSocket != null) {
+            if (servidorSocket != null && !servidorSocket.isClosed()) {
                 servidorSocket.close();
             }
-
         } catch (Exception e) {
-
             agregarLog("Error cerrando servidor: " + e.getMessage());
         }
     }

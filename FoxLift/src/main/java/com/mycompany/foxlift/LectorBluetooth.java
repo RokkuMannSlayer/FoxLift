@@ -1,4 +1,3 @@
-
 package com.mycompany.foxlift;
 
 import com.fazecast.jSerialComm.SerialPort;
@@ -14,8 +13,11 @@ public class LectorBluetooth {
     private SerialPort puerto;
     private Thread hiloLectura;
     private volatile boolean conectado;
+    private volatile boolean cierreSolicitado;
 
-    // Buscar los puertos seriales disponibles.
+    private Consumer<String> receptorMensajes;
+    private Consumer<String> receptorEstado;
+
     public static List<String> detectarPuertos() {
         List<String> puertos = new ArrayList<>();
 
@@ -29,16 +31,26 @@ public class LectorBluetooth {
         return puertos;
     }
 
-    // Conectar con el módulo Bluetooth.
-    public boolean iniciar(String nombrePuerto, Consumer<String> receptor) {
+    public synchronized boolean iniciar(
+            String nombrePuerto,
+            Consumer<String> receptorMensajes,
+            Consumer<String> receptorEstado) {
 
         if (conectado) {
             return true;
         }
 
-        puerto = SerialPort.getCommPort(nombrePuerto);
+        if (nombrePuerto == null || nombrePuerto.isBlank()) {
+            notificarEstado("ERROR: Puerto Bluetooth no válido.");
+            return false;
+        }
 
-        puerto.setComPortParameters(9600, 8, 1, 0);
+        this.receptorMensajes = receptorMensajes;
+        this.receptorEstado = receptorEstado;
+        this.cierreSolicitado = false;
+
+        puerto = SerialPort.getCommPort(nombrePuerto.trim());
+        puerto.setComPortParameters(9600, 8, SerialPort.ONE_STOP_BIT, SerialPort.NO_PARITY);
         puerto.setComPortTimeouts(
             SerialPort.TIMEOUT_READ_SEMI_BLOCKING,
             0,
@@ -47,34 +59,50 @@ public class LectorBluetooth {
 
         if (!puerto.openPort()) {
             puerto = null;
+            notificarEstado("ERROR: No se pudo abrir el puerto " + nombrePuerto + ".");
             return false;
         }
 
         conectado = true;
+        notificarEstado("CONECTADO:" + puerto.getSystemPortName());
 
         hiloLectura = new Thread(() -> {
             try (BufferedReader entrada = new BufferedReader(
                     new InputStreamReader(
                         puerto.getInputStream(),
-                        StandardCharsets.UTF_8
+                        StandardCharsets.US_ASCII
                     ))) {
 
-                String mensaje;
-
-                while (conectado && (mensaje = entrada.readLine()) != null) {
-                    if (receptor != null) {
-                        receptor.accept(mensaje.trim());
+                String linea;
+                while (conectado && !cierreSolicitado && (linea = entrada.readLine()) != null) {
+                    String limpia = linea.trim();
+                    if (!limpia.isEmpty() && this.receptorMensajes != null) {
+                        this.receptorMensajes.accept(limpia);
                     }
                 }
 
             } catch (Exception e) {
-                if (conectado && receptor != null) {
-                    receptor.accept("ERROR BLUETOOTH: " + e.getMessage());
+                String msg = e.getMessage() != null ? e.getMessage() : "";
+                boolean esTimeout = msg.toLowerCase().contains("timed out");
+                if (!esTimeout && conectado && !cierreSolicitado) {
+                    notificarEstado("DESCONECTADO_INESPERADO:" + msg);
                 }
             } finally {
+                boolean caidaInesperada = conectado && !cierreSolicitado;
                 conectado = false;
+
                 if (puerto != null && puerto.isOpen()) {
-                    puerto.closePort();
+                    try {
+                        puerto.closePort();
+                    } catch (Exception ignored) {
+                    }
+                }
+                puerto = null;
+
+                if (caidaInesperada) {
+                    notificarEstado("DESCONECTADO_INESPERADO:Enlace perdido.");
+                } else {
+                    notificarEstado("DESCONECTADO");
                 }
             }
         }, "Lector-Bluetooth");
@@ -85,36 +113,60 @@ public class LectorBluetooth {
         return true;
     }
 
-    // Enviar un comando al Arduino.
     public synchronized boolean enviar(String comando) {
-
-        if (!conectado || puerto == null || !puerto.isOpen()) {
+        if (!conectado || puerto == null || !puerto.isOpen() || comando == null) {
             return false;
         }
 
-        byte[] datos = (comando + "\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        String limpio = comando.trim();
+        if (limpio.isEmpty()) {
+            return false;
+        }
 
+        byte[] datos = (limpio + "\n").getBytes(StandardCharsets.US_ASCII);
         int enviados = puerto.writeBytes(datos, datos.length);
-
-        System.out.println("Comando: " + comando);
-        System.out.println("Bytes enviados: " + enviados);
 
         return enviados == datos.length;
     }
 
     public boolean estaConectado() {
-        return conectado;
+        return conectado && puerto != null && puerto.isOpen();
     }
 
-    // Desconectar el Bluetooth.
-    public synchronized void detener() {
+    public void detener() {
+        SerialPort puertoActual;
+        Thread hiloActual;
 
-        conectado = false;
-
-        if (puerto != null && puerto.isOpen()) {
-            puerto.closePort();
+        synchronized (this) {
+            if (!conectado && puerto == null) {
+                return;
+            }
+            cierreSolicitado = true;
+            conectado = false;
+            puertoActual = puerto;
+            hiloActual = hiloLectura;
+            puerto = null;
         }
 
-        puerto = null;
+        if (puertoActual != null && puertoActual.isOpen()) {
+            try {
+                puertoActual.closePort();
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (hiloActual != null && hiloActual != Thread.currentThread()) {
+            try {
+                hiloActual.join(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void notificarEstado(String estado) {
+        if (receptorEstado != null) {
+            receptorEstado.accept(estado);
+        }
     }
 }

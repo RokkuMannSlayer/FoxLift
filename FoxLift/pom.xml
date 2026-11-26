@@ -16,7 +16,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
-        <exec.mainClass>com.mycompany.foxlift.Foxlift</exec.mainClass>
+        <exec.mainClass>com.mycompany.foxlift.FoxLift</exec.mainClass>
     </properties>
 
     <dependencies>
@@ -53,7 +53,7 @@
                 <artifactId>exec-maven-plugin</artifactId>
                 <version>3.5.0</version>
                 <configuration>
-                    <mainClass>com.mycompany.foxlift.Foxlift</mainClass>
+                    <mainClass>com.mycompany.foxlift.FoxLift</mainClass>
                 </configuration>
             </plugin>
 

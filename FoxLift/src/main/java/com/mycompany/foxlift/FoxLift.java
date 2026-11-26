@@ -3,7 +3,7 @@ package com.mycompany.foxlift;
 
 import javax.swing.SwingUtilities;
 
-public class Foxlift {
+public class FoxLift {
 
     public static void main(String[] args) {
 
