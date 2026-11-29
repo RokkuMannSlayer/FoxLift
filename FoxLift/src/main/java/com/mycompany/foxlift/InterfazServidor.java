@@ -150,6 +150,7 @@ public class InterfazServidor extends JFrame {
         tablaObjetos = new JTable(modeloTabla);
         add(new JScrollPane(tablaObjetos), BorderLayout.CENTER);
 
+        // Se inicializa areaLog ANTES de crearPanelBluetooth() para evitar NullPointerException
         areaLog = new JTextArea();
         areaLog.setEditable(false);
         areaLog.setRows(8);
@@ -236,8 +237,12 @@ public class InterfazServidor extends JFrame {
 
         if ("MODO_AUTONOMO_ON".equals(mensaje) || "MODO_AUTONOMO:ACTIVADO".equals(mensaje)) {
             actualizarEstadoBluetooth("Arduino: modo autónomo ACTIVADO");
-        } else if ("MODO_MANUAL_ON".equals(mensaje) || "MODO_AUTONOMO:DESACTIVADO".equals(mensaje)) {
+        } else if ("MODO_MANUAL_ON".equals(mensaje)
+                || "MODO_AUTONOMO:DESACTIVADO".equals(mensaje)
+                || "MODO_AUTONOMO_OFF_TRAS_CAPTURA".equals(mensaje)) {
             actualizarEstadoBluetooth("Arduino: modo autónomo DESACTIVADO");
+        } else if ("CAPTURA_COMPLETADA".equals(mensaje)) {
+            actualizarEstadoSensor("Sensor Bluetooth: captura completada");
         } else if (mensaje.startsWith("OBJETO:")) {
             procesarLecturaBluetooth(mensaje);
         }
@@ -245,7 +250,11 @@ public class InterfazServidor extends JFrame {
 
     private void procesarEstadoBluetooth(String estado) {
         SwingUtilities.invokeLater(() -> {
-            if (estado.startsWith("DESCONECTADO_INESPERADO")) {
+            if (estado.startsWith("ERROR:")) {
+                establecerEstadoControlesBluetooth(false);
+                lblEstadoBluetooth.setText("Bluetooth: error");
+                agregarLog("ERROR BLUETOOTH: " + estado);
+            } else if (estado.startsWith("DESCONECTADO_INESPERADO")) {
                 establecerEstadoControlesBluetooth(false);
                 lblEstadoBluetooth.setText("Bluetooth: desconexión inesperada");
                 agregarLog("ALERTA: Se perdió la conexión Bluetooth con el robot (" + estado + ").");
