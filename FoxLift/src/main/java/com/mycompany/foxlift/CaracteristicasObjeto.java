@@ -1,5 +1,7 @@
 package com.mycompany.foxlift;
 
+import java.util.Locale;
+
 public class CaracteristicasObjeto {
 
     private final double diametro;
@@ -8,11 +10,24 @@ public class CaracteristicasObjeto {
     private final double densidad;
 
     public CaracteristicasObjeto(double diametro, double peso, double redondez, double densidad) {
-        
-        this.diametro = diametro;
-        this.peso = peso;
-        this.redondez = redondez;
-        this.densidad = densidad;
+        this.diametro = sanitizarValor(diametro, 0.0, 100.0);
+        this.peso = sanitizarValor(peso, 0.0, 100.0);
+        this.redondez = sanitizarValor(redondez, 0.0, 1.5);
+        this.densidad = sanitizarValor(densidad, 0.0, 5.0);
+    }
+
+    private double sanitizarValor(double valor, double min, double max) {
+        if (!Double.isFinite(valor)) {
+            return min;
+        }
+        return Math.max(min, Math.min(max, valor));
+    }
+
+    private double clamp01(double valor) {
+        if (!Double.isFinite(valor)) {
+            return 0.0;
+        }
+        return Math.max(0.0, Math.min(1.0, valor));
     }
 
     public double getDiametro() {
@@ -32,20 +47,26 @@ public class CaracteristicasObjeto {
     }
 
     /**
-     * Convierte las características a valores
-     * normalizados entre 0 y 1 para la red neuronal.
+     * Convierte las características a valores normalizados entre 0 y 1.
      */
     public double[] toInputVector() {
-
         return new double[]{
-            
-            diametro / 30.0, peso / 20.0, redondez,  densidad
+            clamp01((diametro - 3.0) / (35.0 - 3.0)),
+            clamp01((peso - 0.5) / (25.0 - 0.5)),
+            clamp01(redondez),
+            clamp01(densidad / 2.0)
         };
     }
 
     @Override
     public String toString() {
-
-        return String.format("Diámetro: %.2f mm | Peso: %.2f g | Redondez: %.3f | Densidad: %.3f", diametro, peso, redondez, densidad);
+        return String.format(
+                Locale.US,
+                "Diámetro: %.2f mm | Peso: %.2f g | Redondez: %.3f | Densidad: %.3f",
+                diametro,
+                peso,
+                redondez,
+                densidad
+        );
     }
 }
