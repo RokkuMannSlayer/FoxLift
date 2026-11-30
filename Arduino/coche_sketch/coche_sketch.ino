@@ -4,12 +4,12 @@
 
 // --- 1. COMUNICACION BLUETOOTH (HC-06 en pines 10 y 11, sin EN ni STATE) ---
 const int PIN_BT_RX = 10; // Recibe desde HC-06 TXD
-const int PIN_BT_TX = 11; // Envia hacia HC-06 RXD
+const int PIN_BT_TX = 11; // Envia hacia HC-06 RXD (con divisor resistivo 1k / 2k a GND)
 SoftwareSerial bluetooth(PIN_BT_RX, PIN_BT_TX);
 
 // --- 2. SERVOMOTORES (PCA9685 por I2C en A4/A5) ---
 Adafruit_PWMServoDriver pca = Adafruit_PWMServoDriver(0x40);
-const int PIN_PCA_OE = 2; // Opcional: LOW habilita PWM, HIGH deshabilita
+const int PIN_PCA_OE = 2; // LOW habilita PWM, HIGH deshabilita
 #define SERVOMIN 150
 #define SERVOMAX 600
 
@@ -18,6 +18,9 @@ const int SERVO_HOMBRO = 1;
 const int SERVO_CODO   = 2;
 const int SERVO_MUNECA = 3;
 const int SERVO_PINZA  = 4;
+
+const int PINZA_ABIERTA_GRADOS = 0;
+const int PINZA_CERRADA_GRADOS = 85;
 
 // --- 3. MOTORES DC (Driver L298N) ---
 // Canal A: lado derecho | Canal B: lado izquierdo (invertido)
@@ -36,21 +39,26 @@ const int ECHO_SENSOR_1 = 8;
 const int TRIG_SENSOR_2 = 12;
 const int ECHO_SENSOR_2 = 13;
 
-// --- 5. PARAMETROS DE NAVEGACION, TAMANO Y CALIBRACION ---
-const int UMBRAL_DETECCION_CM = 25;   // Distancia a la que frena para inspeccionar
-const int UMBRAL_CAPTURA_CM   = 8;    // Distancia ideal para iniciar rutinaCaptura()
-const int UMBRAL_PARED_CM     = 30;   // Lecturas laterales <= este valor indican ancho de pared
+// --- 5. PARAMETROS DE NAVEGACION, PARADA EN X Y CALIBRACION ---
+const int UMBRAL_DETECCION_CM    = 28;   // Distancia a la que frena para inspeccionar
+const int DISTANCIA_OBJETIVO_CM  = 9;    // Distancia X exacta para detenerse y cerrar pinza
+const int DISTANCIA_MIN_PINZA_CM = 4;    // Evita agarrar si ya se paso demasiado cerca
+const int UMBRAL_PARED_CM        = 35;   // Lecturas laterales <= este valor indican pared/bloque ancho
 
-const int VEL_AVANCE_BASE = 210;
-const int VEL_GIRO_BASE   = 190;
+const int VEL_AVANCE_BASE = 200;
+const int VEL_GIRO_BASE   = 195;
 int offsetLadoA = 0; // Ajuste fino PWM lado derecho (-255..255)
 int offsetLadoB = 0; // Ajuste fino PWM lado izquierdo (-255..255)
 
-const unsigned long TIEMPO_PASO_LATERAL_MS = 240;
-const unsigned long TIEMPO_ESQUIVE_ATRAS_MS = 280;
-const unsigned long TIEMPO_ESQUIVE_GIRO_MS  = 420;
-const unsigned long TIEMPO_APROX_MS       = 220;
-const unsigned long COOLDOWN_BUSQUEDA_MS  = 180;
+// Giro lateral ampliado para cubrir mayor angulo hacia izquierda y derecha
+const unsigned long TIEMPO_GIRO_AMPLIO_MS    = 380; // Paso de giro amplio hacia cada lado
+const unsigned long PAUSA_ASENTAMIENTO_MS    = 140; // Pausa para estabilizar chasis y ecos tras girar
+const unsigned long TIEMPO_ESQUIVE_ATRAS_MS  = 280;
+const unsigned long TIEMPO_ESQUIVE_GIRO_MS   = 460;
+const unsigned long TIEMPO_APROX_MS          = 180;
+const unsigned long COOLDOWN_BUSQUEDA_MS     = 170;
+const unsigned long PULSO_BUSQUEDA_MS        = 150;
+const unsigned long INTERVALO_TELEMETRIA_MS  = 350;
 
 enum TipoObjeto {
   OBJETO_NINGUNO,
@@ -61,9 +69,31 @@ enum TipoObjeto {
 bool modoAutonomo = false;
 unsigned long ultimoPulsoBusqueda = 0;
 bool enPulsoBusqueda = false;
+unsigned long ultimaTelemetria = 0;
+
+long ultimaDistS1 = -1;
+long ultimaDistS2 = -1;
+long ultimaDistActiva = -1;
+String ultimoEstado = "INICIO";
 
 void logBT(const String &msg) {
   bluetooth.println(msg);
+}
+
+void reportarTelemetria(bool forzar = false) {
+  unsigned long ahora = millis();
+  if (!forzar && (ahora - ultimaTelemetria < INTERVALO_TELEMETRIA_MS)) {
+    return;
+  }
+  ultimaTelemetria = ahora;
+
+  String linea = "TELEMETRIA;MODO:";
+  linea += (modoAutonomo ? "AUTO" : "MAN");
+  linea += ";S1:" + String(ultimaDistS1);
+  linea += ";S2:" + String(ultimaDistS2);
+  linea += ";DIST:" + String(ultimaDistActiva);
+  linea += ";ESTADO:" + ultimoEstado;
+  logBT(linea);
 }
 
 // --- CONTROL DE VELOCIDAD Y MOVIMIENTO POR LADO ---
@@ -73,8 +103,6 @@ void aplicarVelocidad(int pwmDer, int pwmIzq) {
 
   analogWrite(ENA, finalA);
   analogWrite(ENB, finalB);
-
-  logBT("VEL -> Der/A (ENA): " + String(finalA) + " | Izq/B (ENB): " + String(finalB));
 }
 
 // Lado A: lado derecho
@@ -82,15 +110,12 @@ void moverLadoA(const char* sentido) {
   if (strcmp(sentido, "ADELANTE") == 0) {
     digitalWrite(IN1, HIGH);
     digitalWrite(IN2, LOW);
-    logBT("LADO A / DER (IN1/IN2): ADELANTE");
   } else if (strcmp(sentido, "ATRAS") == 0) {
     digitalWrite(IN1, LOW);
     digitalWrite(IN2, HIGH);
-    logBT("LADO A / DER (IN1/IN2): ATRAS");
   } else {
     digitalWrite(IN1, LOW);
     digitalWrite(IN2, LOW);
-    logBT("LADO A / DER (IN1/IN2): DETENIDO");
   }
 }
 
@@ -99,15 +124,12 @@ void moverLadoB(const char* sentido) {
   if (strcmp(sentido, "ADELANTE") == 0) {
     digitalWrite(IN3, LOW);
     digitalWrite(IN4, HIGH);
-    logBT("LADO B / IZQ (IN3/IN4): ADELANTE [INV]");
   } else if (strcmp(sentido, "ATRAS") == 0) {
     digitalWrite(IN3, HIGH);
     digitalWrite(IN4, LOW);
-    logBT("LADO B / IZQ (IN3/IN4): ATRAS [INV]");
   } else {
     digitalWrite(IN3, LOW);
     digitalWrite(IN4, LOW);
-    logBT("LADO B / IZQ (IN3/IN4): DETENIDO");
   }
 }
 
@@ -159,55 +181,80 @@ long leerDistanciaPrincipal() {
   delay(25);
   long d2 = obtenerDistancia(TRIG_SENSOR_2, ECHO_SENSOR_2);
 
-  if (d1 > 0 && d2 > 0) return min(d1, d2);
-  if (d1 > 0) return d1;
-  if (d2 > 0) return d2;
-  return -1;
+  ultimaDistS1 = d1;
+  ultimaDistS2 = d2;
+
+  long activa = -1;
+  if (d1 > 0 && d2 > 0) {
+    activa = min(d1, d2);
+  } else if (d1 > 0) {
+    activa = d1;
+  } else if (d2 > 0) {
+    activa = d2;
+  }
+
+  ultimaDistActiva = activa;
+  reportarTelemetria(false);
+  return activa;
 }
 
-// --- INSPECCION LATERAL Y DEFINICION DE TAMANO ---
-TipoObjeto evaluarTamanoPorMovimientoLateral(long distCentro) {
-  logBT("INSPECCION LATERAL: MIDIENDO ANCHO DEL OBJETO");
+// --- BARRIDO Y GIRO LATERAL AMPLIADO ---
+long girarYMedir(bool haciaIzquierda, unsigned long msGiro) {
+  if (haciaIzquierda) {
+    girarIzquierda();
+  } else {
+    girarDerecha();
+  }
+  delay(msGiro);
+  detenerMotores();
+  delay(PAUSA_ASENTAMIENTO_MS);
+  return leerDistanciaPrincipal();
+}
 
-  // Paso lateral a la izquierda y medicion
+TipoObjeto evaluarBarridoLateralAmplio(long distCentro) {
+  ultimoEstado = "BARRIDO_LATERAL";
+  reportarTelemetria(true);
+  logBT("BARRIDO LATERAL AMPLIADO: EXPLORANDO IZQUIERDA Y DERECHA");
+
+  long distIzq = girarYMedir(true, TIEMPO_GIRO_AMPLIO_MS);
+
+  girarYMedir(false, TIEMPO_GIRO_AMPLIO_MS);
+  long distDer = girarYMedir(false, TIEMPO_GIRO_AMPLIO_MS);
+
   girarIzquierda();
-  delay(TIEMPO_PASO_LATERAL_MS);
+  delay(TIEMPO_GIRO_AMPLIO_MS);
   detenerMotores();
-  delay(60);
-  long distIzq = leerDistanciaPrincipal();
-
-  // Regreso al centro y paso lateral a la derecha + medicion
-  girarDerecha();
-  delay(TIEMPO_PASO_LATERAL_MS);
-  detenerMotores();
-  delay(60);
-
-  girarDerecha();
-  delay(TIEMPO_PASO_LATERAL_MS);
-  detenerMotores();
-  delay(60);
-  long distDer = leerDistanciaPrincipal();
-
-  // Volver aproximadamente al centro
-  girarIzquierda();
-  delay(TIEMPO_PASO_LATERAL_MS);
-  detenerMotores();
+  delay(PAUSA_ASENTAMIENTO_MS);
 
   bool detectaIzq = (distIzq > 0 && distIzq <= UMBRAL_PARED_CM);
   bool detectaDer = (distDer > 0 && distDer <= UMBRAL_PARED_CM);
   bool detectaCen = (distCentro > 0 && distCentro <= UMBRAL_PARED_CM);
 
-  logBT("MEDIDAS -> IZQ: " + String(distIzq) + "cm | CEN: " + String(distCentro) + "cm | DER: " + String(distDer) + "cm");
+  logBT("MEDIDAS BARRIDO -> IZQ: " + String(distIzq) + "cm | CEN: " + String(distCentro) + "cm | DER: " + String(distDer) + "cm");
 
-  // Si el objeto sigue presente tanto a la izquierda como a la derecha, se trata de un obstaculo ancho/pared
   if (detectaCen && detectaIzq && detectaDer) {
     logBT("TAMANO: GRANDE (PARED / BLOQUE ANCHO)");
     return OBJETO_PARED;
   }
 
-  // Si es puntual/compacto (visible al frente pero no abarca ambos laterales con amplitud)
   if (detectaCen && !(detectaIzq && detectaDer)) {
     logBT("TAMANO: COMPACTO (POSIBLE CANICA)");
+    return OBJETO_CANICA;
+  }
+
+  if (detectaIzq && !detectaDer) {
+    logBT("OBJETO DETECTADO EN SECTOR IZQUIERDO AMPLIO -> REORIENTANDO");
+    girarIzquierda();
+    delay(TIEMPO_GIRO_AMPLIO_MS / 2);
+    detenerMotores();
+    return OBJETO_CANICA;
+  }
+
+  if (detectaDer && !detectaIzq) {
+    logBT("OBJETO DETECTADO EN SECTOR DERECHO AMPLIO -> REORIENTANDO");
+    girarDerecha();
+    delay(TIEMPO_GIRO_AMPLIO_MS / 2);
+    detenerMotores();
     return OBJETO_CANICA;
   }
 
@@ -216,24 +263,31 @@ TipoObjeto evaluarTamanoPorMovimientoLateral(long distCentro) {
 }
 
 void esquivarPared() {
+  ultimoEstado = "ESQUIVANDO_PARED";
+  reportarTelemetria(true);
   logBT("ACCION: ESQUIVANDO PARED");
+
   retroceder();
   delay(TIEMPO_ESQUIVE_ATRAS_MS);
   detenerMotores();
+  delay(80);
 
   girarDerecha();
   delay(TIEMPO_ESQUIVE_GIRO_MS);
   detenerMotores();
+  delay(80);
 }
 
 void buscarCanica() {
+  ultimoEstado = "BUSCANDO";
   unsigned long ahora = millis();
   if (!enPulsoBusqueda && (ahora - ultimoPulsoBusqueda >= COOLDOWN_BUSQUEDA_MS)) {
     ultimoPulsoBusqueda = ahora;
     enPulsoBusqueda = true;
-    logBT("BUSCANDO CANICA -> GIRO");
+    logBT("BUSCANDO CANICA -> GIRO AMPLIO");
     girarIzquierda();
-  } else if (enPulsoBusqueda && (ahora - ultimoPulsoBusqueda >= 110)) {
+    reportarTelemetria(true);
+  } else if (enPulsoBusqueda && (ahora - ultimoPulsoBusqueda >= PULSO_BUSQUEDA_MS)) {
     ultimoPulsoBusqueda = ahora;
     enPulsoBusqueda = false;
     detenerMotores();
@@ -241,13 +295,15 @@ void buscarCanica() {
 }
 
 void aproximarObjetivo() {
+  ultimoEstado = "APROXIMANDO";
+  reportarTelemetria(true);
   logBT("APROXIMANDO A CANICA");
   avanzar();
   delay(TIEMPO_APROX_MS);
   detenerMotores();
 }
 
-// --- BRAZO / CAPTURA (PCA9685) ---
+// --- BRAZO / PARADA EN X Y CIERRE DE PINZA (PCA9685) ---
 void moverServo(int canal, int grados) {
   grados = constrain(grados, 0, 180);
   int pulso = map(grados, 0, 180, SERVOMIN, SERVOMAX);
@@ -259,58 +315,87 @@ void posicionReposo() {
   moverServo(SERVO_HOMBRO, 45);
   moverServo(SERVO_CODO, 120);
   moverServo(SERVO_MUNECA, 90);
-  moverServo(SERVO_PINZA, 0);
+  moverServo(SERVO_PINZA, PINZA_ABIERTA_GRADOS);
 }
 
-void rutinaCaptura() {
-  logBT("INICIANDO RUTINA DE CAPTURA");
-  moverServo(SERVO_PINZA, 0);
-  moverServo(SERVO_BASE, 90);
-  delay(500);
+bool confirmarDistanciaObjetivo() {
+  int confirmaciones = 0;
+  for (int i = 0; i < 3; i++) {
+    long d = leerDistanciaPrincipal();
+    if (d >= DISTANCIA_MIN_PINZA_CM && d <= DISTANCIA_OBJETIVO_CM) {
+      confirmaciones++;
+    }
+    if (i < 2) {
+      delay(30);
+    }
+  }
+  return confirmaciones >= 2;
+}
 
-  moverServo(SERVO_CODO, 150);
-  moverServo(SERVO_HOMBRO, 125);
-  moverServo(SERVO_MUNECA, 120);
-  delay(800);
+void detenerYAgarrarConPinza() {
+  detenerMotores();
+  delay(80);
 
-  moverServo(SERVO_PINZA, 90);
+  if (!confirmarDistanciaObjetivo()) {
+    ultimoEstado = "REINTENTANDO_DIST_X";
+    reportarTelemetria(true);
+    logBT("PARADA A X CANCELADA: LECTURA FUERA DE RANGO");
+    return;
+  }
+
+  ultimoEstado = "DETENIDO_CERRANDO_PINZA";
+  reportarTelemetria(true);
+  logBT("DETENIDO A DISTANCIA X (" + String(ultimaDistActiva) + " CM) -> CERRANDO PINZA");
+
+  moverServo(SERVO_PINZA, PINZA_ABIERTA_GRADOS);
+  delay(250);
+  moverServo(SERVO_PINZA, PINZA_CERRADA_GRADOS);
   delay(600);
 
-  moverServo(SERVO_HOMBRO, 45);
-  delay(500);
-  moverServo(SERVO_CODO, 90);
-  moverServo(SERVO_MUNECA, 90);
-  delay(600);
-
-  moverServo(SERVO_BASE, 180);
-  delay(800);
-  moverServo(SERVO_PINZA, 0);
-  delay(500);
-
-  posicionReposo();
-  delay(600);
-  logBT("CAPTURA COMPLETADA");
+  modoAutonomo = false;
+  detenerMotores();
+  ultimoEstado = "PINZA_CERRADA_AUTO_OFF";
+  reportarTelemetria(true);
+  logBT("AGARRE COMPLETO -> MODO_AUTONOMO_OFF");
 }
 
 // --- LOGICA PRINCIPAL DE NAVEGACION ---
 void ejecutarLogicaNavegacion(long dist) {
+  // 1) Si ya esta dentro de la distancia X (y no demasiado pegado), detenerse y cerrar la pinza
+  if (dist >= DISTANCIA_MIN_PINZA_CM && dist <= DISTANCIA_OBJETIVO_CM) {
+    enPulsoBusqueda = false;
+    detenerYAgarrarConPinza();
+    return;
+  }
+
+  // 2) Si se paso por debajo del minimo de pinza, retroceder un toque para reubicar
+  if (dist > 0 && dist < DISTANCIA_MIN_PINZA_CM) {
+    enPulsoBusqueda = false;
+    detenerMotores();
+    ultimoEstado = "MUY_CERCA_RETROCEDIENDO";
+    reportarTelemetria(true);
+    retroceder();
+    delay(150);
+    detenerMotores();
+    return;
+  }
+
+  // 3) Deteccion previa para inspeccionar y aproximar hasta X
   if (dist > 0 && dist <= UMBRAL_DETECCION_CM) {
     enPulsoBusqueda = false;
     detenerMotores();
+    ultimoEstado = "OBJETO_DETECTADO";
+    reportarTelemetria(true);
     logBT("OBJETO DETECTADO A " + String(dist) + " CM -> FRENANDO");
 
-    TipoObjeto tipo = evaluarTamanoPorMovimientoLateral(dist);
+    TipoObjeto tipo = evaluarBarridoLateralAmplio(dist);
 
     if (tipo == OBJETO_PARED) {
       esquivarPared();
     } else if (tipo == OBJETO_CANICA) {
       long distActual = leerDistanciaPrincipal();
-      if (distActual > 0 && distActual <= UMBRAL_CAPTURA_CM) {
-        logBT("CANICA EN RANGO DE CAPTURA (" + String(distActual) + " CM)");
-        rutinaCaptura();
-        modoAutonomo = false;
-        detenerMotores();
-        logBT("MODO_AUTONOMO_OFF_TRAS_CAPTURA");
+      if (distActual >= DISTANCIA_MIN_PINZA_CM && distActual <= DISTANCIA_OBJETIVO_CM) {
+        detenerYAgarrarConPinza();
       } else {
         aproximarObjetivo();
       }
@@ -320,8 +405,9 @@ void ejecutarLogicaNavegacion(long dist) {
     return;
   }
 
-  // Avance normal mientras no haya deteccion cercana
+  // 4) Avance normal mientras no haya deteccion cercana
   enPulsoBusqueda = false;
+  ultimoEstado = "AVANZANDO";
   avanzar();
 }
 
@@ -334,6 +420,8 @@ void leerBluetooth() {
       case 'A':
         modoAutonomo = true;
         enPulsoBusqueda = false;
+        ultimoEstado = "MODO_AUTONOMO";
+        reportarTelemetria(true);
         logBT("MODO_AUTONOMO_ON");
         break;
 
@@ -341,17 +429,24 @@ void leerBluetooth() {
         modoAutonomo = false;
         enPulsoBusqueda = false;
         detenerMotores();
+        ultimoEstado = "MODO_MANUAL";
+        reportarTelemetria(true);
         logBT("MODO_MANUAL_ON");
         break;
 
-      case 'F': if (!modoAutonomo) avanzar(); break;
-      case 'B': if (!modoAutonomo) retroceder(); break;
-      case 'L': if (!modoAutonomo) girarIzquierda(); break;
-      case 'R': if (!modoAutonomo) girarDerecha(); break;
-      case 'S': detenerMotores(); break;
+      case 'E':
+        detenerMotores();
+        evaluarBarridoLateralAmplio(leerDistanciaPrincipal());
+        break;
 
-      case 'O': moverServo(SERVO_PINZA, 0); break;
-      case 'C': moverServo(SERVO_PINZA, 85); break;
+      case 'F': if (!modoAutonomo) { ultimoEstado = "AVANZAR_MAN"; avanzar(); } break;
+      case 'B': if (!modoAutonomo) { ultimoEstado = "RETROCEDER_MAN"; retroceder(); } break;
+      case 'L': if (!modoAutonomo) { ultimoEstado = "IZQUIERDA_MAN"; girarIzquierda(); } break;
+      case 'R': if (!modoAutonomo) { ultimoEstado = "DERECHA_MAN"; girarDerecha(); } break;
+      case 'S': detenerMotores(); ultimoEstado = "DETENIDO"; reportarTelemetria(true); break;
+
+      case 'O': moverServo(SERVO_PINZA, PINZA_ABIERTA_GRADOS); break;
+      case 'C': moverServo(SERVO_PINZA, PINZA_CERRADA_GRADOS); break;
       default: break;
     }
   }
@@ -383,6 +478,8 @@ void setup() {
   posicionReposo();
   detenerMotores();
 
+  ultimoEstado = "LISTO";
+  reportarTelemetria(true);
   logBT("ORQUITA_CLIENTE_LISTO");
 }
 
@@ -392,6 +489,8 @@ void loop() {
   if (modoAutonomo) {
     long dist = leerDistanciaPrincipal();
     ejecutarLogicaNavegacion(dist);
+  } else {
+    reportarTelemetria(false);
   }
 
   delay(40);
