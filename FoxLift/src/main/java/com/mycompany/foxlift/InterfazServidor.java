@@ -110,10 +110,48 @@ public class InterfazServidor extends JFrame {
         this.clasificador = new ClasificadorCanica();
         this.modoEscapeActivo = false;
 
+        configurarClasificador();
         configurarVentana();
         crearInterfaz();
         iniciarTimerSonar();
         actualizarCantidadDesdeArchivo();
+    }
+
+    private void configurarClasificador() {
+        this.clasificador.setDecisionListener((decision, caracteristicas, distanciaCm, origen) -> {
+            String cmd;
+            switch (decision) {
+                case CANICA:
+                    cmd = "CMD:CAPTURAR_CANICA";
+                    break;
+                case APROXIMAR:
+                    cmd = "CMD:APROXIMAR";
+                    break;
+                case PARED:
+                    cmd = "CMD:ESQUIVAR_PARED";
+                    break;
+                case BUSCAR:
+                default:
+                    cmd = "CMD:BUSCAR";
+                    break;
+            }
+
+            // Si la conexión activa es lectorBluetooth, reenvía el comando por ahí para no abrir dos puertos
+            if (lectorBluetooth.estaConectado()) {
+                lectorBluetooth.enviar(cmd);
+            } else {
+                clasificador.enviarComandoArduino(cmd);
+            }
+
+            agregarLog(String.format(
+                    Locale.US,
+                    "Clasificador [%s] -> %s (%.1f cm) => %s",
+                    origen,
+                    decision,
+                    distanciaCm,
+                    cmd
+            ));
+        });
     }
 
     // =====================================================
@@ -175,8 +213,8 @@ public class InterfazServidor extends JFrame {
         btnBuscarBluetooth.addActionListener(e -> buscarPuertosBluetooth());
         btnConectarBluetooth.addActionListener(e -> conectarBluetooth());
         btnDesconectarBluetooth.addActionListener(e -> desconectarBluetooth());
-        btnEncenderArduino.addActionListener(e -> enviarComandoArduino("A"));
-        btnApagarArduino.addActionListener(e -> enviarComandoArduino("M"));
+        btnEncenderArduino.addActionListener(e -> activarModoAutonomoOrquita());
+        btnApagarArduino.addActionListener(e -> desactivarModoAutonomoOrquita());
         btnProbarSensor2.addActionListener(e -> enviarComandoArduino("T"));
         btnBarridoAmplio.addActionListener(e -> enviarComandoArduino("W"));
 
@@ -275,7 +313,7 @@ public class InterfazServidor extends JFrame {
     }
 
     // =====================================================
-    // CONTROL BLUETOOTH
+    // CONTROL BLUETOOTH Y CLASIFICADOR
     // =====================================================
 
     private void buscarPuertosBluetooth() {
@@ -336,6 +374,26 @@ public class InterfazServidor extends JFrame {
         hiloConexion.start();
     }
 
+    private void activarModoAutonomoOrquita() {
+        if (!lectorBluetooth.estaConectado()) {
+            agregarLog("La conexión aún no está establecida o estable para enviar comandos.");
+            return;
+        }
+        lectorBluetooth.enviar("A");
+        lectorBluetooth.enviar("CMD:JAVA_AUTONOMO_ON");
+        agregarLog("Modo autónomo activado ('A' + CMD:JAVA_AUTONOMO_ON).");
+    }
+
+    private void desactivarModoAutonomoOrquita() {
+        if (!lectorBluetooth.estaConectado()) {
+            agregarLog("La conexión aún no está establecida o estable para enviar comandos.");
+            return;
+        }
+        lectorBluetooth.enviar("CMD:JAVA_AUTONOMO_OFF");
+        lectorBluetooth.enviar("M");
+        agregarLog("Modo manual activado (CMD:JAVA_AUTONOMO_OFF + 'M').");
+    }
+
     private void procesarMensajeBluetooth(String mensaje) {
         if (mensaje == null || mensaje.isBlank()) {
             return;
@@ -358,12 +416,12 @@ public class InterfazServidor extends JFrame {
 
         agregarLog("BLUETOOTH: [" + mensaje + "]");
 
-        if ("MODO_AUTONOMO_ON".equals(mensaje)) {
+        if ("MODO_AUTONOMO_ON".equals(mensaje) || "JAVA_AUTONOMO_ON".equals(mensaje)) {
             modoOrquita = "AUTO";
             estadoOrquita = "MODO_AUTONOMO";
             actualizarEstadoBluetooth("Orquita: MODO AUTÓNOMO");
             panelRadar.repaint();
-        } else if ("MODO_MANUAL_ON".equals(mensaje) || "MODO_AUTONOMO_OFF".equals(mensaje)) {
+        } else if ("MODO_MANUAL_ON".equals(mensaje) || "MODO_AUTONOMO_OFF".equals(mensaje) || "JAVA_AUTONOMO_OFF".equals(mensaje)) {
             modoOrquita = "MAN";
             actualizarEstadoBluetooth("Orquita: MODO MANUAL");
             panelRadar.repaint();
@@ -376,7 +434,6 @@ public class InterfazServidor extends JFrame {
     }
 
     private void procesarTelemetria(String linea) {
-        // Formato: TELEMETRIA;MODO:AUTO;S1:24;S2:30;DIST:24;SENSOR:S1;CAPTURAS:1;ESTADO:AVANZANDO_RECTO
         String[] partes = linea.split(";");
         for (int i = 1; i < partes.length; i++) {
             int idx = partes[i].indexOf(':');
@@ -444,7 +501,6 @@ public class InterfazServidor extends JFrame {
     }
 
     private void procesarEvento(String linea) {
-        // Formato: EVENTO;CATEGORIA;DETALLE
         String[] partes = linea.split(";", 3);
         String categoria = partes.length > 1 ? partes[1].trim() : "EVENTO";
         String detalle = partes.length > 2 ? partes[2].trim() : "";
@@ -470,7 +526,6 @@ public class InterfazServidor extends JFrame {
     }
 
     private void procesarRegistroBluetooth(String linea) {
-        // Formato: REGISTRO;DIST:8;SENSOR:S1;CAPTURAS:1
         long distReg = distActiva;
         String sensorReg = sensorActivo;
 
@@ -689,6 +744,10 @@ public class InterfazServidor extends JFrame {
                         salida[0], salida[1], clasificacion
                 ));
 
+                if ("AUTO".equalsIgnoreCase(modoOrquita)) {
+                    clasificador.evaluarYEnviarOrden(objeto, distancia);
+                }
+
                 String seguridad = (distancia >= 5.0 && distancia <= 9.0)
                         ? "VENTANA_CAPTURA_SEGURA"
                         : "DETECCION_APROX";
@@ -837,11 +896,9 @@ public class InterfazServidor extends JFrame {
             int h = getHeight();
             int maxCm = 40;
 
-            // Fondo limpio
             g2.setColor(BG_OSCURO);
             g2.fillRect(0, 0, w, h);
 
-            // Encabezado compacto
             g2.setColor(Color.WHITE);
             g2.setFont(new Font("SansSerif", Font.BOLD, 13));
             g2.drawString("SONAR ULTRASÓNICO S1 — ORQUITA", 14, 20);
@@ -854,15 +911,12 @@ public class InterfazServidor extends JFrame {
                     36
             );
 
-            // Leyenda discreta arriba a la derecha
             dibujarLeyendaCompacta(g2, w - 210, 14);
 
-            // Geometría del abanico de sonar
             int cx = w / 2;
             int cy = h - 16;
             int radioMax = Math.max(75, Math.min(w / 2 - 36, h - 58));
 
-            // Cono de cobertura suave (-42° a +42°)
             int aperturaTotal = 84;
             int anguloInicioArco = 90 - (aperturaTotal / 2);
             GradientPaint gradCono = new GradientPaint(
@@ -872,7 +926,6 @@ public class InterfazServidor extends JFrame {
             g2.setPaint(gradCono);
             g2.fillArc(cx - radioMax, cy - radioMax, radioMax * 2, radioMax * 2, anguloInicioArco, aperturaTotal);
 
-            // Arcos concéntricos de distancia (10, 20, 30, 40 cm)
             g2.setFont(new Font("SansSerif", Font.PLAIN, 10));
             for (int cm = 10; cm <= maxCm; cm += 10) {
                 int r = (int) ((cm / (double) maxCm) * radioMax);
@@ -884,7 +937,6 @@ public class InterfazServidor extends JFrame {
                 g2.drawString(cm + " cm", cx + r - 30, cy - 4);
             }
 
-            // Líneas radiales limpias (-42°, 0°, +42°)
             double[] sectores = {-42.0, 0.0, 42.0};
             for (double ang : sectores) {
                 double rad = Math.toRadians(ang - 90.0);
@@ -895,7 +947,6 @@ public class InterfazServidor extends JFrame {
                 g2.drawLine(cx, cy, x2, y2);
             }
 
-            // Ondas expansivas del Ultrasónico 1 (S1) al detectar
             double origenAnguloS1 = -12.0;
             double radOrigenS1 = Math.toRadians(origenAnguloS1 - 90.0);
             int s1OriginX = cx + (int) (Math.cos(radOrigenS1) * 10);
@@ -909,14 +960,12 @@ public class InterfazServidor extends JFrame {
                 Composite compPrev = g2.getComposite();
                 g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha));
 
-                // Arco de onda propagándose desde S1
                 g2.setStroke(new BasicStroke(2.2f));
                 g2.setColor(SONAR_TEAL);
                 int arcoSpan = 56;
                 int arcoStart = (int) Math.round(90.0 - onda.anguloDeg - (arcoSpan / 2.0));
                 g2.drawArc(s1OriginX - rActual, s1OriginY - rActual, rActual * 2, rActual * 2, arcoStart, arcoSpan);
 
-                // Pulso de rebote en el punto detectado por S1
                 if (onda.progreso >= 0.80) {
                     double radEco = Math.toRadians(onda.anguloDeg - 90.0);
                     int ecoX = cx + (int) (Math.cos(radEco) * rDestino);
@@ -931,7 +980,6 @@ public class InterfazServidor extends JFrame {
                 g2.setComposite(compPrev);
             }
 
-            // Haz de escaneo principal
             double radHaz = Math.toRadians(anguloBarrido - 90.0);
             int hx = cx + (int) (Math.cos(radHaz) * radioMax);
             int hy = cy + (int) (Math.sin(radHaz) * radioMax);
@@ -939,7 +987,6 @@ public class InterfazServidor extends JFrame {
             g2.setColor(HAZ_AZUL);
             g2.drawLine(cx, cy, hx, hy);
 
-            // Eco detectado por S1
             if (distS1 > 0) {
                 double d1Clamped = Math.min(distS1, maxCm);
                 int r1 = (int) ((d1Clamped / maxCm) * radioMax);
@@ -953,7 +1000,6 @@ public class InterfazServidor extends JFrame {
                 g2.drawString("S1 " + distS1 + "cm", x1 - 44, y1 - 6);
             }
 
-            // Eco detectado por S2
             if (distS2 > 0) {
                 double d2Clamped = Math.min(distS2, maxCm);
                 int r2 = (int) ((d2Clamped / maxCm) * radioMax);
@@ -967,7 +1013,6 @@ public class InterfazServidor extends JFrame {
                 g2.drawString("S2 " + distS2 + "cm", x2 + 8, y2 - 6);
             }
 
-            // Indicador principal de distancia activa / zona segura
             if (distActiva > 0) {
                 double dActClamped = Math.min(distActiva, maxCm);
                 int rAct = (int) ((dActClamped / maxCm) * radioMax);
@@ -987,7 +1032,6 @@ public class InterfazServidor extends JFrame {
                 g2.drawString(etiquetaActiva, ax + 10, ay + 4);
             }
 
-            // Base de Orquita al centro inferior
             g2.setColor(new Color(71, 85, 105));
             g2.fillRoundRect(cx - 18, cy - 6, 36, 12, 6, 6);
 
@@ -1053,5 +1097,12 @@ public class InterfazServidor extends JFrame {
         } catch (Exception e) {
             agregarLog("Error cerrando servidor: " + e.getMessage());
         }
+    }
+
+    @Override
+    public void dispose() {
+        detenerServidor();
+        clasificador.close();
+        super.dispose();
     }
 }

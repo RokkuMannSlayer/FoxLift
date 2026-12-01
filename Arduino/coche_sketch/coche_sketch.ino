@@ -28,8 +28,8 @@ const int ESLABON3_REPOSO   = 130;
 const int GARRA_ABIERTA     = 170;
 const int GARRA_CERRADA     = 140;
 
-// Postura para atrapar al frente
-const int ESLABON1_ATRAPAR  = 45;
+// Postura para atrapar al frente (eslabon 1 a 90, eslabon 2 y 3 en su postura)
+const int ESLABON1_ATRAPAR  = 90;
 const int ESLABON2_ATRAPAR  = 78;
 const int ESLABON3_ATRAPAR  = 105;
 
@@ -61,28 +61,29 @@ const int ECHO_SENSOR_2 = 13;
 // --- 5. PARAMETROS DE NAVEGACION, ESQUIVE DERECHA Y CAIDA EN SENSOR 2 ---
 const int UMBRAL_DETECCION_CM     = 28;
 const int UMBRAL_FRENTE_LIBRE_CM  = 36;
-const int DISTANCIA_OBJETIVO_CM   = 12;
-const int DISTANCIA_MIN_PINZA_CM  = 4;
+const int DISTANCIA_OBJETIVO_CM   = 14;
+const int DISTANCIA_MIN_PINZA_CM  = 3;
 const int UMBRAL_PARED_CM         = 34;
-const int TOLERANCIA_ESTABLE_CM   = 3;
+const int TOLERANCIA_ESTABLE_CM   = 4;
 const int MAX_PASOS_ESQUIVE_EXTRA = 14;
 
 // Umbral de caida sobre Sensor 2 (cm): lectura corta al pasar la canica cayendo
 const int UMBRAL_CAIDA_S2_CM          = 22;
 const unsigned long VENTANA_CAIDA_S2_MS = 1800;
 
-const int VEL_AVANCE_BASE  = 220;
-const int VEL_GIRO_BASE    = 230;
-const int VEL_GIRO_FORZADO = 255;
+// Velocidad intermedia controlada para avanzar y girar con mejor deteccion
+const int VEL_AVANCE_BASE  = 185;
+const int VEL_GIRO_BASE    = 175;
+const int VEL_GIRO_FORZADO = 225;
 int offsetLadoA = 0; // Ajuste fino PWM lado derecho (OUT1/OUT2)
 int offsetLadoB = 0; // Ajuste fino PWM lado izquierdo (OUT3/OUT4)
 
-const unsigned long TIEMPO_GIRO_BARRIDO_MS  = 360;
-const unsigned long PAUSA_ASENTAMIENTO_MS   = 95;
-const unsigned long TIEMPO_ESQUIVE_ATRAS_MS = 380;
-const unsigned long TIEMPO_GIRO_FORZADO_MS  = 1450;
-const unsigned long TIEMPO_PASO_FORZADO_MS  = 340;
-const unsigned long TIEMPO_APROX_MS         = 210;
+const unsigned long TIEMPO_GIRO_BARRIDO_MS  = 320;
+const unsigned long PAUSA_ASENTAMIENTO_MS   = 110;
+const unsigned long TIEMPO_ESQUIVE_ATRAS_MS = 320;
+const unsigned long TIEMPO_GIRO_FORZADO_MS  = 1250;
+const unsigned long TIEMPO_PASO_FORZADO_MS  = 320;
+const unsigned long TIEMPO_APROX_MS         = 180;
 const unsigned long COOLDOWN_BUSQUEDA_MS    = 90;
 const unsigned long PULSO_BUSQUEDA_MS       = 220;
 const unsigned long INTERVALO_TELEMETRIA_MS = 300;
@@ -107,9 +108,10 @@ String sensorActivoNombre = "S1";
 int contadorCapturasSeguras = 0;
 int anguloActualServo[16];
 String bufferSerialJava = "";
+String bufferBluetooth = "";
 
 void leerComandos();
-void ejecutarCapturaYRegistroEnSensor2();
+void ejecutarCapturaYRegistroEnSensor2(bool forzarSinValidarDistancia = false);
 void esquivarParedMuchoDerecha();
 void aproximarObjetivo();
 void buscarConMovimiento();
@@ -150,8 +152,8 @@ void esperarAtendiendoComandos(unsigned long ms) {
 }
 
 void aplicarVelocidad(int pwmDer, int pwmIzq) {
-  int valA = (pwmDer <= 0) ? 0 : constrain(pwmDer + offsetLadoA, 145, 255);
-  int valB = (pwmIzq <= 0) ? 0 : constrain(pwmIzq + offsetLadoB, 145, 255);
+  int valA = (pwmDer <= 0) ? 0 : constrain(pwmDer + offsetLadoA, 135, 255);
+  int valB = (pwmIzq <= 0) ? 0 : constrain(pwmIzq + offsetLadoB, 135, 255);
 
   analogWrite(ENA, valA);
   analogWrite(ENB, valB);
@@ -217,13 +219,11 @@ void girarDerecha() {
 }
 
 void forzarGiroDerechaEsquive(unsigned long duracionMs) {
-  digitalWrite(IN1, LOW);
-  digitalWrite(IN2, HIGH);
-  digitalWrite(IN3, LOW);
-  digitalWrite(IN4, HIGH);
+  moverLadoA("ATRAS");
+  moverLadoB("ADELANTE");
 
-  int pwmDer = constrain(VEL_GIRO_FORZADO + offsetLadoA, 180, 255);
-  int pwmIzq = constrain(VEL_GIRO_FORZADO + offsetLadoB, 180, 255);
+  int pwmDer = constrain(VEL_GIRO_FORZADO + offsetLadoA, 175, 255);
+  int pwmIzq = constrain(VEL_GIRO_FORZADO + offsetLadoB, 175, 255);
 
   analogWrite(ENA, pwmDer);
   analogWrite(ENB, pwmIzq);
@@ -242,7 +242,7 @@ void escribirServo(int canal, int grados) {
   pca.setPWM(canal, 0, pulso);
 }
 
-void moverServoSuave(int canal, int destino, int paso = 4, int demoraMs = 12) {
+void moverServoSuave(int canal, int destino, int paso = 3, int demoraMs = 15) {
   if (canal < 0 || canal > 15) return;
   destino = constrain(destino, 0, 180);
   int actual = anguloActualServo[canal];
@@ -261,6 +261,10 @@ void moverServoSuave(int canal, int destino, int paso = 4, int demoraMs = 12) {
   escribirServo(canal, destino);
 }
 
+void moverServoLentoCaptura(int canal, int destino) {
+  moverServoSuave(canal, destino, 2, 22);
+}
+
 void posicionReposoBrazo() {
   moverServoSuave(SERVO_BASE, BASE_REPOSO);
   moverServoSuave(SERVO_ESLABON_1, ESLABON1_REPOSO);
@@ -271,15 +275,39 @@ void posicionReposoBrazo() {
 
 // --- LECTURA DE ULTRASONIDOS ---
 long obtenerDistancia(int pinTrig, int pinEcho) {
-  digitalWrite(pinTrig, LOW);
-  delayMicroseconds(2);
-  digitalWrite(pinTrig, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(pinTrig, LOW);
+  long muestras[3];
+  int n = 0;
 
-  long duracion = pulseIn(pinEcho, HIGH, 20000);
-  if (duracion == 0) return -1;
-  return duracion / 58;
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(pinTrig, LOW);
+    delayMicroseconds(2);
+    digitalWrite(pinTrig, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(pinTrig, LOW);
+
+    long duracion = pulseIn(pinEcho, HIGH, 20000);
+    if (duracion > 0) {
+      long cm = duracion / 58;
+      if (cm >= 2 && cm <= 120) {
+        muestras[n++] = cm;
+      }
+    }
+    if (i < 2) delay(6);
+  }
+
+  if (n == 0) return -1;
+  if (n == 1) return muestras[0];
+
+  for (int i = 0; i < n - 1; i++) {
+    for (int j = i + 1; j < n; j++) {
+      if (muestras[j] < muestras[i]) {
+        long aux = muestras[i];
+        muestras[i] = muestras[j];
+        muestras[j] = aux;
+      }
+    }
+  }
+  return muestras[n / 2];
 }
 
 long leerSensor1Navegacion() {
@@ -301,12 +329,12 @@ bool detectarCaidaEnSensor2(long &distCaida) {
     ultimaDistS2 = d2;
 
     if (d2 > 0 && d2 <= UMBRAL_CAIDA_S2_CM) {
-      if (lineaBase <= 0 || abs(lineaBase - d2) >= 3 || d2 <= UMBRAL_CAIDA_S2_CM) {
+      if (lineaBase <= 0 || abs(lineaBase - d2) >= 2 || d2 <= UMBRAL_CAIDA_S2_CM) {
         distCaida = d2;
         return true;
       }
     }
-    delay(18);
+    delay(15);
   }
 
   return false;
@@ -348,8 +376,8 @@ TipoObjeto clasificarElementoEnFrente(long distCentro) {
   bool hayCen = (distCentro > 0 && distCentro <= UMBRAL_PARED_CM);
 
   bool superficieAmpliaConstante = hayCen && hayIzq && hayDer &&
-                                    (abs(distIzq - distCentro) <= 6) &&
-                                    (abs(distDer - distCentro) <= 6);
+                                    (abs(distIzq - distCentro) <= 8) &&
+                                    (abs(distDer - distCentro) <= 8);
 
   if (superficieAmpliaConstante || (hayCen && hayIzq && hayDer)) {
     ultimoEstado = "DETECTADO_PARED";
@@ -366,20 +394,24 @@ TipoObjeto clasificarElementoEnFrente(long distCentro) {
   if (hayIzq && !hayDer) {
     ultimoEstado = "OBJETO_A_LA_IZQUIERDA";
     reportarEvento("CLASIFICACION", "OBJETO_IZQ");
-    girarIzquierda();
-    esperarAtendiendoComandos(TIEMPO_GIRO_BARRIDO_MS / 2);
-    detenerMotores();
-    esperarAtendiendoComandos(PAUSA_ASENTAMIENTO_MS);
+    if (!decisionExternaJava) {
+      girarIzquierda();
+      esperarAtendiendoComandos(TIEMPO_GIRO_BARRIDO_MS / 2);
+      detenerMotores();
+      esperarAtendiendoComandos(PAUSA_ASENTAMIENTO_MS);
+    }
     return OBJETO_CANICA;
   }
 
   if (hayDer && !hayIzq) {
     ultimoEstado = "OBJETO_A_LA_DERECHA";
     reportarEvento("CLASIFICACION", "OBJETO_DER");
-    girarDerecha();
-    esperarAtendiendoComandos(TIEMPO_GIRO_BARRIDO_MS / 2);
-    detenerMotores();
-    esperarAtendiendoComandos(PAUSA_ASENTAMIENTO_MS);
+    if (!decisionExternaJava) {
+      girarDerecha();
+      esperarAtendiendoComandos(TIEMPO_GIRO_BARRIDO_MS / 2);
+      detenerMotores();
+      esperarAtendiendoComandos(PAUSA_ASENTAMIENTO_MS);
+    }
     return OBJETO_CANICA;
   }
 
@@ -393,6 +425,8 @@ void esquivarParedMuchoDerecha() {
   ultimoEstado = "FORZANDO_GIRO_DERECHA";
   reportarTelemetria(true);
   reportarEvento("NAVEGACION", "FORZAR_GIRO_DERECHA");
+
+  posicionReposoBrazo();
 
   retrocederRecto();
   esperarAtendiendoComandos(TIEMPO_ESQUIVE_ATRAS_MS);
@@ -460,7 +494,7 @@ bool confirmarDistanciaEnS1(long &distanciaConfirmada) {
     }
   }
 
-  if (validas < 2) {
+  if (validas < 1) {
     return false;
   }
 
@@ -481,12 +515,12 @@ bool confirmarDistanciaEnS1(long &distanciaConfirmada) {
   return true;
 }
 
-void ejecutarCapturaYRegistroEnSensor2() {
+void ejecutarCapturaYRegistroEnSensor2(bool forzarSinValidarDistancia) {
   detenerMotores();
   esperarAtendiendoComandos(70);
 
-  long distS1Confirmada = -1;
-  if (!confirmarDistanciaEnS1(distS1Confirmada)) {
+  long distS1Confirmada = ultimaDistS1;
+  if (!forzarSinValidarDistancia && !confirmarDistanciaEnS1(distS1Confirmada)) {
     ultimoEstado = "CAPTURA_NO_CONFIRMADA";
     reportarTelemetria(true);
     reportarEvento("CAPTURA", "CANCELADA_DIST_S1");
@@ -497,13 +531,14 @@ void ejecutarCapturaYRegistroEnSensor2() {
   reportarTelemetria(true);
   reportarEvento("CAPTURA", "ATRAPAR_DIST_S1:" + String(distS1Confirmada));
 
-  moverServoSuave(SERVO_QUINTO, GARRA_ABIERTA);
-  moverServoSuave(SERVO_ESLABON_1, ESLABON1_ATRAPAR);
-  moverServoSuave(SERVO_ESLABON_2, ESLABON2_ATRAPAR);
-  moverServoSuave(SERVO_ESLABON_3, ESLABON3_ATRAPAR);
-  delay(200);
-  moverServoSuave(SERVO_QUINTO, GARRA_CERRADA);
-  delay(350);
+  // Bajar lento: Eslabon 1 a 90, Eslabon 2 y 3 en su postura, luego solo cerrar la garra
+  moverServoLentoCaptura(SERVO_QUINTO, GARRA_ABIERTA);
+  moverServoLentoCaptura(SERVO_ESLABON_1, ESLABON1_ATRAPAR);
+  moverServoLentoCaptura(SERVO_ESLABON_2, ESLABON2_ATRAPAR);
+  moverServoLentoCaptura(SERVO_ESLABON_3, ESLABON3_ATRAPAR);
+  delay(220);
+  moverServoLentoCaptura(SERVO_QUINTO, GARRA_CERRADA);
+  delay(400);
 
   ultimoEstado = "SOLTANDO_SOBRE_SENSOR2";
   reportarTelemetria(true);
@@ -513,7 +548,7 @@ void ejecutarCapturaYRegistroEnSensor2() {
   moverServoSuave(SERVO_ESLABON_1, ESLABON1_SOLTAR_S2);
   moverServoSuave(SERVO_ESLABON_2, ESLABON2_SOLTAR_S2);
   moverServoSuave(SERVO_ESLABON_3, ESLABON3_SOLTAR_S2);
-  delay(200);
+  delay(220);
   moverServoSuave(SERVO_QUINTO, GARRA_ABIERTA);
 
   long distCaidaS2 = -1;
@@ -543,7 +578,7 @@ void ejecutarLogicaNavegacion(long distS1) {
     ultimoEstado = "ELEMENTO_DETECTADO_CAPTURA";
     reportarTelemetria(true);
     if (!decisionExternaJava) {
-      ejecutarCapturaYRegistroEnSensor2();
+      ejecutarCapturaYRegistroEnSensor2(false);
     }
     return;
   }
@@ -553,9 +588,11 @@ void ejecutarLogicaNavegacion(long distS1) {
     detenerMotores();
     ultimoEstado = "MUY_CERCA_RETROCEDIENDO";
     reportarTelemetria(true);
-    retrocederRecto();
-    esperarAtendiendoComandos(180);
-    detenerMotores();
+    if (!decisionExternaJava) {
+      retrocederRecto();
+      esperarAtendiendoComandos(180);
+      detenerMotores();
+    }
     return;
   }
 
@@ -573,7 +610,7 @@ void ejecutarLogicaNavegacion(long distS1) {
       } else if (tipo == OBJETO_CANICA) {
         long distActual = leerSensor1Navegacion();
         if (distActual >= DISTANCIA_MIN_PINZA_CM && distActual <= DISTANCIA_OBJETIVO_CM) {
-          ejecutarCapturaYRegistroEnSensor2();
+          ejecutarCapturaYRegistroEnSensor2(false);
         } else {
           aproximarObjetivo();
         }
@@ -589,26 +626,32 @@ void ejecutarLogicaNavegacion(long distS1) {
   avanzarRecto();
 }
 
-void procesarLineaSerialJava(String linea) {
+void procesarLineaComando(String linea) {
   linea.trim();
-  linea.toUpperCase();
   if (linea.length() == 0) return;
 
-  if (linea == "CMD:CAPTURAR_CANICA") {
-    ejecutarCapturaYRegistroEnSensor2();
-  } else if (linea == "CMD:ESQUIVAR_PARED") {
+  String upper = linea;
+  upper.toUpperCase();
+
+  if (upper == "CMD:CAPTURAR_CANICA") {
+    ejecutarCapturaYRegistroEnSensor2(true);
+  } else if (upper == "CMD:ESQUIVAR_PARED") {
     esquivarParedMuchoDerecha();
-  } else if (linea == "CMD:APROXIMAR") {
+  } else if (upper == "CMD:APROXIMAR") {
     aproximarObjetivo();
-  } else if (linea == "CMD:BUSCAR") {
+  } else if (upper == "CMD:BUSCAR") {
     buscarConMovimiento();
-  } else if (linea == "CMD:JAVA_AUTONOMO_ON") {
+  } else if (upper == "CMD:JAVA_AUTONOMO_ON") {
     decisionExternaJava = true;
     modoAutonomo = true;
+    ultimoEstado = "MODO_AUTONOMO";
+    reportarTelemetria(true);
     logMsg("JAVA_AUTONOMO_ON");
-  } else if (linea == "CMD:JAVA_AUTONOMO_OFF") {
+  } else if (upper == "CMD:JAVA_AUTONOMO_OFF") {
     decisionExternaJava = false;
     logMsg("JAVA_AUTONOMO_OFF");
+  } else if (linea.length() == 1) {
+    procesarCaracter(linea.charAt(0));
   }
 }
 
@@ -661,11 +704,9 @@ void procesarCaracter(char comando) {
 void leerComandos() {
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
-    procesarCaracter(c);
-
     if (c == '\n' || c == '\r') {
       if (bufferSerialJava.length() > 0) {
-        procesarLineaSerialJava(bufferSerialJava);
+        procesarLineaComando(bufferSerialJava);
         bufferSerialJava = "";
       }
     } else {
@@ -674,7 +715,15 @@ void leerComandos() {
   }
 
   while (bluetooth.available() > 0) {
-    procesarCaracter((char)bluetooth.read());
+    char c = (char)bluetooth.read();
+    if (c == '\n' || c == '\r') {
+      if (bufferBluetooth.length() > 0) {
+        procesarLineaComando(bufferBluetooth);
+        bufferBluetooth = "";
+      }
+    } else {
+      bufferBluetooth += c;
+    }
   }
 }
 

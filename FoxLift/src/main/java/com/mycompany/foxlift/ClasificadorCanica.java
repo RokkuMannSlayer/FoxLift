@@ -7,6 +7,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.function.Consumer;
 import org.neuroph.core.NeuralNetwork;
 import org.neuroph.core.data.DataSet;
 import org.neuroph.nnet.MultiLayerPerceptron;
@@ -20,6 +21,11 @@ public class ClasificadorCanica implements AutoCloseable {
         PARED,
         APROXIMAR,
         BUSCAR
+    }
+
+    @FunctionalInterface
+    public interface DecisionListener {
+        void onDecision(DecisionElemento decision, CaracteristicasObjeto caracteristicas, double distanciaCm, String lineaOrigen);
     }
 
     private static final String ARCHIVO_RED = "red_canicas.nnet";
@@ -43,11 +49,17 @@ public class ClasificadorCanica implements AutoCloseable {
     private static final double CANICA_REDONDEZ_REF = 0.97;
     private static final double CANICA_DENSIDAD_REF = 0.95;
 
+    // Medidas estimadas cuando el objeto NO es canica (pared, cargador, bloque, etc.)
+    private static final double PARED_DIAMETRO_REF = 32.0;
+    private static final double PARED_PESO_REF     = 16.0;
+    private static final double PARED_REDONDEZ_REF = 0.40;
+    private static final double PARED_DENSIDAD_REF = 0.35;
+
     // Umbrales de distancia y anti-bucle (cm y ms)
-    private static final double UMBRAL_OBJETO_CERCANO_CM = 30.0;
-    private static final double UMBRAL_PARED_SECTOR_CM   = 26.0;
-    private static final double DISTANCIA_CAPTURA_MAX_CM = 12.0;
-    private static final double UMBRAL_CONFIANZA_MINIMA  = 0.50;
+    private static final double UMBRAL_OBJETO_CERCANO_CM = 28.0;
+    private static final double UMBRAL_PARED_SECTOR_CM   = 28.0;
+    private static final double DISTANCIA_CAPTURA_MAX_CM = 14.0;
+    private static final double UMBRAL_CONFIANZA_MINIMA  = 0.55;
     private static final long   COOLDOWN_COMANDO_MS      = 650L;
 
     private NeuralNetwork<?> redNeuronal;
@@ -56,11 +68,49 @@ public class ClasificadorCanica implements AutoCloseable {
     private volatile boolean escuchando = false;
     private Thread hiloLectura;
 
+    private DecisionListener decisionListener;
+    private Consumer<String> lineaListener;
+
     private DecisionElemento ultimaDecisionEnviada = null;
     private long ultimoEnvioComandoMs = 0L;
 
     public ClasificadorCanica() {
         inicializarRed();
+    }
+
+    public void setDecisionListener(DecisionListener listener) {
+        this.decisionListener = listener;
+    }
+
+    public void setLineaListener(Consumer<String> listener) {
+        this.lineaListener = listener;
+    }
+
+    // =====================================================
+    // CONTROL DESDE INTERFAZ SERVIDOR
+    // =====================================================
+
+    public void activarModoAutonomo() {
+        ultimaDecisionEnviada = null;
+        enviarComandoArduino("CMD:JAVA_AUTONOMO_ON");
+    }
+
+    public void desactivarModoAutonomo() {
+        ultimaDecisionEnviada = null;
+        enviarComandoArduino("CMD:JAVA_AUTONOMO_OFF");
+    }
+
+    /**
+     * Recibe caracteristicas ya medidas/definidas (por ejemplo desde interfazServidor
+     * o caracteristicasCanica) y envia la orden correspondiente al Arduino.
+     */
+    public DecisionElemento evaluarYEnviarOrden(CaracteristicasObjeto caracteristicas, double distanciaCm) {
+        DecisionElemento decision = resolverDecisionDesdeCaracteristicas(caracteristicas, distanciaCm);
+        aplicarAccionParaDecision(decision, distanciaCm);
+        if (decisionListener != null) {
+            decisionListener.onDecision(decision, caracteristicas, distanciaCm, "INTERFAZ_SERVIDOR");
+        }
+        return decision;
     }
 
     // =====================================================
@@ -168,7 +218,7 @@ public class ClasificadorCanica implements AutoCloseable {
     }
 
     // =====================================================
-    // DECISION DE CANICA VS PARED (SIN ESQUIVE CONSTANTE)
+    // DECISION DE CANICA VS PARED / NO CANICA
     // =====================================================
 
     public DecisionElemento procesarLineaArduino(String linea) {
@@ -176,21 +226,38 @@ public class ClasificadorCanica implements AutoCloseable {
             return DecisionElemento.BUSCAR;
         }
 
+        if (lineaListener != null) {
+            lineaListener.accept(linea);
+        }
+
         if (linea.startsWith("ANALISIS;")) {
             double izq = extraerValorDouble(linea, "IZQ", -1.0);
             double cen = extraerValorDouble(linea, "CEN", -1.0);
             double der = extraerValorDouble(linea, "DER", -1.0);
 
-            DecisionElemento decision = decidirDesdeBarrido(izq, cen, der);
-            aplicarAccionParaDecision(decision, cen);
+            CaracteristicasObjeto muestra = construirCaracteristicasDesdeBarrido(izq, cen, der);
+            double distRef = (cen > 0) ? cen : ((izq > 0) ? izq : der);
+            DecisionElemento decision = decidirDesdeBarrido(izq, cen, der, muestra);
+            aplicarAccionParaDecision(decision, distRef);
+
+            if (decisionListener != null) {
+                decisionListener.onDecision(decision, muestra, distRef, linea);
+            }
             return decision;
         }
 
         if (linea.startsWith("TELEMETRIA;") && linea.contains("ESTADO:ELEMENTO_DETECTADO")) {
             double s1 = extraerValorDouble(linea, "S1", -1.0);
-            if (s1 > 0 && s1 <= DISTANCIA_CAPTURA_MAX_CM) {
-                DecisionElemento decision = decidirDesdeDistanciaPuntual(s1);
+            if (s1 > 0 && s1 <= UMBRAL_OBJETO_CERCANO_CM) {
+                // Una lectura cruda de proximidad sin confirmación de canica se trata como NO CANICA (PARED)
+                // para evitar bajar la garra sobre obstáculos como cargadores o paredes
+                CaracteristicasObjeto muestra = CaracteristicasObjeto.obstaculoNoCanicaReferencia();
+                DecisionElemento decision = resolverDecisionDesdeCaracteristicas(muestra, s1);
                 aplicarAccionParaDecision(decision, s1);
+
+                if (decisionListener != null) {
+                    decisionListener.onDecision(decision, muestra, s1, linea);
+                }
                 return decision;
             }
         }
@@ -198,51 +265,66 @@ public class ClasificadorCanica implements AutoCloseable {
         return DecisionElemento.BUSCAR;
     }
 
+    private CaracteristicasObjeto construirCaracteristicasDesdeBarrido(double distIzq, double distCen, double distDer) {
+        int sectoresOcupados = ((distIzq > 0 && distIzq <= UMBRAL_PARED_SECTOR_CM) ? 1 : 0)
+                + ((distCen > 0 && distCen <= UMBRAL_PARED_SECTOR_CM) ? 1 : 0)
+                + ((distDer > 0 && distDer <= UMBRAL_PARED_SECTOR_CM) ? 1 : 0);
+
+        // Si hay más de un sector con eco cercano, es superficie amplia / obstáculo no canica
+        boolean esAmplio = sectoresOcupados >= 2;
+        return esAmplio
+                ? CaracteristicasObjeto.obstaculoNoCanicaReferencia()
+                : CaracteristicasObjeto.canicaReferencia();
+    }
+
     public DecisionElemento decidirDesdeBarrido(double distIzq, double distCen, double distDer) {
-        boolean paredIzq = distIzq > 0 && distIzq <= UMBRAL_PARED_SECTOR_CM;
-        boolean paredCen = distCen > 0 && distCen <= UMBRAL_PARED_SECTOR_CM;
-        boolean paredDer = distDer > 0 && distDer <= UMBRAL_PARED_SECTOR_CM;
+        return decidirDesdeBarrido(distIzq, distCen, distDer, construirCaracteristicasDesdeBarrido(distIzq, distCen, distDer));
+    }
 
-        // Solo es PARED si hay deteccion cercana en los 3 sectores o un bloque ancho continuo en los 3
-        boolean superficiePared = paredIzq && paredCen && paredDer
-                && Math.abs(distIzq - distCen) <= 7.0
-                && Math.abs(distDer - distCen) <= 7.0;
+    private DecisionElemento decidirDesdeBarrido(double distIzq, double distCen, double distDer, CaracteristicasObjeto muestra) {
+        boolean cercaIzq = distIzq > 0 && distIzq <= UMBRAL_PARED_SECTOR_CM;
+        boolean cercaCen = distCen > 0 && distCen <= UMBRAL_PARED_SECTOR_CM;
+        boolean cercaDer = distDer > 0 && distDer <= UMBRAL_PARED_SECTOR_CM;
 
-        if (superficiePared || (paredIzq && paredCen && paredDer)) {
+        int sectoresCerca = (cercaIzq ? 1 : 0) + (cercaCen ? 1 : 0) + (cercaDer ? 1 : 0);
+
+        if (sectoresCerca >= 3) {
             return DecisionElemento.PARED;
         }
+        if (sectoresCerca == 2) {
+            if (cercaIzq && cercaCen && Math.abs(distIzq - distCen) <= 12.0) {
+                return DecisionElemento.PARED;
+            }
+            if (cercaCen && cercaDer && Math.abs(distCen - distDer) <= 12.0) {
+                return DecisionElemento.PARED;
+            }
+            if (cercaIzq && cercaDer && Math.abs(distIzq - distDer) <= 12.0) {
+                return DecisionElemento.PARED;
+            }
+        }
 
-        boolean hayObjeto = (distCen > 0 && distCen <= UMBRAL_OBJETO_CERCANO_CM)
-                || (distIzq > 0 && distIzq <= UMBRAL_OBJETO_CERCANO_CM)
-                || (distDer > 0 && distDer <= UMBRAL_OBJETO_CERCANO_CM);
-
-        if (!hayObjeto) {
+        double distReferencia = (cercaCen) ? distCen : ((cercaIzq) ? distIzq : (cercaDer ? distDer : -1.0));
+        if (distReferencia <= 0) {
             return DecisionElemento.BUSCAR;
         }
 
-        double distReferencia = (distCen > 0) ? distCen : ((distIzq > 0) ? distIzq : distDer);
-        int sectoresOcupados = ((distIzq > 0 && distIzq <= UMBRAL_OBJETO_CERCANO_CM) ? 1 : 0)
-                + ((distCen > 0 && distCen <= UMBRAL_OBJETO_CERCANO_CM) ? 1 : 0)
-                + ((distDer > 0 && distDer <= UMBRAL_OBJETO_CERCANO_CM) ? 1 : 0);
+        return resolverDecisionDesdeCaracteristicas(muestra, distReferencia);
+    }
 
-        // Medidas consistentes con una canica cuando ocupa 1 o 2 sectores puntuales
-        double diametroEstimado = (sectoresOcupados <= 2) ? CANICA_DIAMETRO_REF : 32.0;
-        double pesoEstimado     = (sectoresOcupados <= 2) ? CANICA_PESO_REF     : 16.0;
-        double redondezEstimada = (sectoresOcupados <= 2) ? CANICA_REDONDEZ_REF : 0.40;
-        double densidadEstimada = (sectoresOcupados <= 2) ? CANICA_DENSIDAD_REF : 0.35;
-
-        CaracteristicasObjeto muestra = new CaracteristicasObjeto(
-                diametroEstimado, pesoEstimado, redondezEstimada, densidadEstimada
-        );
+    private DecisionElemento resolverDecisionDesdeCaracteristicas(CaracteristicasObjeto muestra, double distanciaCm) {
+        if (muestra == null || distanciaCm <= 0) {
+            return DecisionElemento.BUSCAR;
+        }
 
         String etiqueta = clasificar(muestra);
-        if ("CANICA".equals(etiqueta)) {
-            if (distReferencia > 0 && distReferencia <= DISTANCIA_CAPTURA_MAX_CM) {
+        if ("CANICA".equals(etiqueta) && distanciaCm <= UMBRAL_OBJETO_CERCANO_CM) {
+            if (distanciaCm <= DISTANCIA_CAPTURA_MAX_CM) {
                 return DecisionElemento.CANICA;
             }
             return DecisionElemento.APROXIMAR;
         }
 
+        // Todo lo que no sea CANICA válida se clasifica como PARED para esquivar sin mover la garra
         return DecisionElemento.PARED;
     }
 
@@ -250,21 +332,14 @@ public class ClasificadorCanica implements AutoCloseable {
         if (distanciaCm <= 0) {
             return DecisionElemento.BUSCAR;
         }
-        CaracteristicasObjeto muestra = new CaracteristicasObjeto(
-                CANICA_DIAMETRO_REF, CANICA_PESO_REF, CANICA_REDONDEZ_REF, CANICA_DENSIDAD_REF
-        );
-        String etiqueta = clasificar(muestra);
-        if ("CANICA".equals(etiqueta) && distanciaCm <= DISTANCIA_CAPTURA_MAX_CM) {
-            return DecisionElemento.CANICA;
-        }
-        return DecisionElemento.APROXIMAR;
+        CaracteristicasObjeto muestra = CaracteristicasObjeto.obstaculoNoCanicaReferencia();
+        return resolverDecisionDesdeCaracteristicas(muestra, distanciaCm);
     }
 
     private synchronized void aplicarAccionParaDecision(DecisionElemento decision, double distanciaCm) {
         long ahora = System.currentTimeMillis();
         boolean esPrioritaria = (decision == DecisionElemento.CANICA || decision == DecisionElemento.PARED);
 
-        // Evita inundar el Arduino con comandos repetidos mientras ejecuta una accion
         if (!esPrioritaria && decision == ultimaDecisionEnviada && (ahora - ultimoEnvioComandoMs < COOLDOWN_COMANDO_MS)) {
             return;
         }
@@ -311,7 +386,7 @@ public class ClasificadorCanica implements AutoCloseable {
     }
 
     // =====================================================
-    // INICIALIZAR RED
+    // INICIALIZAR Y ENTRENAR RED
     // =====================================================
 
     private void inicializarRed() {
@@ -333,16 +408,19 @@ public class ClasificadorCanica implements AutoCloseable {
         entrenarRed();
     }
 
-    // =====================================================
-    // ENTRENAR RED
-    // =====================================================
+    public synchronized void reentrenarRed() {
+        File archivo = new File(ARCHIVO_RED);
+        if (archivo.exists()) {
+            archivo.delete();
+        }
+        entrenarRed();
+    }
 
     private void entrenarRed() {
         System.out.println("Entrenando red neuronal de clasificación de canicas...");
 
         DataSet conjuntoEntrenamiento = new DataSet(4, 2);
 
-        // CANICAS: tamano intermedio (~15-23), peso moderado, alta redondez y densidad
         agregarCanica(conjuntoEntrenamiento, 16.0, 4.5, 0.97, 0.95);
         agregarCanica(conjuntoEntrenamiento, 18.0, 5.2, 0.99, 0.96);
         agregarCanica(conjuntoEntrenamiento, 20.0, 6.1, 0.98, 0.94);
@@ -353,7 +431,6 @@ public class ClasificadorCanica implements AutoCloseable {
         agregarCanica(conjuntoEntrenamiento, 17.0, 4.2, 0.96, 0.94);
         agregarCanica(conjuntoEntrenamiento, 21.0, 6.8, 0.98, 0.96);
 
-        // NO CANICAS / PAREDES: objetos muy chicos/grandes, baja redondez o combinaciones atipicas
         agregarNoCanica(conjuntoEntrenamiento, 5.0, 1.0, 0.60, 0.30);
         agregarNoCanica(conjuntoEntrenamiento, 30.0, 15.0, 0.70, 0.50);
         agregarNoCanica(conjuntoEntrenamiento, 10.0, 12.0, 0.55, 0.40);
