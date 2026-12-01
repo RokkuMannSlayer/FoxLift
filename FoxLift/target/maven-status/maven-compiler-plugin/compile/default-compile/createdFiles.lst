@@ -6,6 +6,7 @@ com\mycompany\foxlift\Auditor.class
 com\mycompany\foxlift\CaracteristicasObjeto.class
 com\mycompany\foxlift\RegistroObjeto.class
 com\mycompany\foxlift\SimuladorSensor.class
+com\mycompany\foxlift\ClasificadorCanica$DecisionElemento.class
 com\mycompany\foxlift\InterfazServidor$OndaSonar.class
 com\mycompany\foxlift\InterfazServidor.class
 com\mycompany\foxlift\InterfazServidor$1.class
