@@ -16,6 +16,14 @@ public class CaracteristicasObjeto {
         this.densidad = sanitizarValor(densidad, 0.0, 5.0);
     }
 
+    public static CaracteristicasObjeto canicaReferencia() {
+        return new CaracteristicasObjeto(19.0, 5.8, 0.97, 0.95);
+    }
+
+    public static CaracteristicasObjeto obstaculoNoCanicaReferencia() {
+        return new CaracteristicasObjeto(32.0, 16.0, 0.40, 0.35);
+    }
+
     private double sanitizarValor(double valor, double min, double max) {
         if (!Double.isFinite(valor)) {
             return min;

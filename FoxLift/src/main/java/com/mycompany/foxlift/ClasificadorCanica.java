@@ -1,14 +1,32 @@
 package com.mycompany.foxlift;
 
+import com.fazecast.jSerialComm.SerialPort;
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.function.Consumer;
 import org.neuroph.core.NeuralNetwork;
 import org.neuroph.core.data.DataSet;
 import org.neuroph.nnet.MultiLayerPerceptron;
 import org.neuroph.nnet.learning.MomentumBackpropagation;
 import org.neuroph.util.TransferFunctionType;
 
-public class ClasificadorCanica {
+public class ClasificadorCanica implements AutoCloseable {
+
+    public enum DecisionElemento {
+        CANICA,
+        PARED,
+        APROXIMAR,
+        BUSCAR
+    }
+
+    @FunctionalInterface
+    public interface DecisionListener {
+        void onDecision(DecisionElemento decision, CaracteristicasObjeto caracteristicas, double distanciaCm, String lineaOrigen);
+    }
 
     private static final String ARCHIVO_RED = "red_canicas.nnet";
 
@@ -25,16 +43,344 @@ public class ClasificadorCanica {
     private static final double MIN_DENSIDAD = 0.0;
     private static final double MAX_DENSIDAD = 2.0;
 
-    private static final double UMBRAL_CONFIANZA_MINIMA = 0.50;
+    // Umbrales de distancia y anti-bucle (cm y ms)
+    private static final double UMBRAL_OBJETO_CERCANO_CM = 30.0;
+    private static final double UMBRAL_PARED_SECTOR_CM   = 30.0;
+    private static final double DISTANCIA_CAPTURA_MAX_CM = 15.0;
+    private static final double UMBRAL_CONFIANZA_MINIMA  = 0.55;
+    private static final long   COOLDOWN_COMANDO_MS      = 650L;
 
     private NeuralNetwork<?> redNeuronal;
+    private SerialPort puertoSerial;
+    private OutputStream salidaSerial;
+    private volatile boolean escuchando = false;
+    private Thread hiloLectura;
+
+    private DecisionListener decisionListener;
+    private Consumer<String> lineaListener;
+    private Consumer<String> enviadorExterno;
+
+    private DecisionElemento ultimaDecisionEnviada = null;
+    private long ultimoEnvioComandoMs = 0L;
 
     public ClasificadorCanica() {
         inicializarRed();
     }
 
+    public void setDecisionListener(DecisionListener listener) {
+        this.decisionListener = listener;
+    }
+
+    public void setLineaListener(Consumer<String> listener) {
+        this.lineaListener = listener;
+    }
+
+    /**
+     * Permite delegar el envío de comandos al LectorBluetooth ya conectado
+     * para evitar abrir dos veces el mismo puerto COM.
+     */
+    public void setEnviadorComando(Consumer<String> enviadorExterno) {
+        this.enviadorExterno = enviadorExterno;
+    }
+
     // =====================================================
-    // INICIALIZAR RED
+    // CONTROL DESDE INTERFAZ SERVIDOR
+    // =====================================================
+
+    public void activarModoAutonomo() {
+        ultimaDecisionEnviada = null;
+        enviarComandoArduino("CMD:JAVA_AUTONOMO_ON");
+    }
+
+    public void desactivarModoAutonomo() {
+        ultimaDecisionEnviada = null;
+        enviarComandoArduino("CMD:JAVA_AUTONOMO_OFF");
+    }
+
+    public DecisionElemento evaluarYEnviarOrden(CaracteristicasObjeto caracteristicas, double distanciaCm) {
+        DecisionElemento decision = resolverDecisionDesdeCaracteristicas(caracteristicas, distanciaCm);
+        aplicarAccionParaDecision(decision, distanciaCm);
+        if (decisionListener != null) {
+            decisionListener.onDecision(decision, caracteristicas, distanciaCm, "INTERFAZ_SERVIDOR");
+        }
+        return decision;
+    }
+
+    // =====================================================
+    // CONEXION SERIAL CON ARDUINO (OPCIONAL SI NO SE USA LectorBluetooth)
+    // =====================================================
+
+    public synchronized boolean conectarArduino(String nombrePuerto, int baudRate) {
+        desconectarArduino();
+
+        SerialPort elegido = null;
+        for (SerialPort p : SerialPort.getCommPorts()) {
+            if (nombrePuerto != null && !nombrePuerto.isBlank()) {
+                if (p.getSystemPortName().equalsIgnoreCase(nombrePuerto)
+                        || p.getDescriptivePortName().toLowerCase(Locale.ROOT).contains(nombrePuerto.toLowerCase(Locale.ROOT))) {
+                    elegido = p;
+                    break;
+                }
+            }
+        }
+
+        if (elegido == null) {
+            SerialPort[] disponibles = SerialPort.getCommPorts();
+            if (disponibles.length > 0) {
+                elegido = disponibles[0];
+            }
+        }
+
+        if (elegido == null) {
+            return false;
+        }
+
+        elegido.setBaudRate(baudRate > 0 ? baudRate : 9600);
+        elegido.setNumDataBits(8);
+        elegido.setNumStopBits(SerialPort.ONE_STOP_BIT);
+        elegido.setParity(SerialPort.NO_PARITY);
+        elegido.setComPortTimeouts(SerialPort.TIMEOUT_READ_SEMI_BLOCKING, 1000, 0);
+
+        if (!elegido.openPort()) {
+            return false;
+        }
+
+        this.puertoSerial = elegido;
+        this.salidaSerial = elegido.getOutputStream();
+        this.escuchando = true;
+
+        this.hiloLectura = new Thread(this::bucleEscuchaArduino, "Arduino-Clasificador-Listener");
+        this.hiloLectura.setDaemon(true);
+        this.hiloLectura.start();
+        return true;
+    }
+
+    public synchronized void enviarComandoArduino(String comando) {
+        if (comando == null || comando.isBlank()) {
+            return;
+        }
+        if (enviadorExterno != null) {
+            enviadorExterno.accept(comando);
+            return;
+        }
+        if (puertoSerial == null || !puertoSerial.isOpen() || salidaSerial == null) {
+            return;
+        }
+        try {
+            String payload = comando.endsWith("\n") ? comando : comando + "\n";
+            salidaSerial.write(payload.getBytes(StandardCharsets.UTF_8));
+            salidaSerial.flush();
+        } catch (Exception e) {
+            System.err.println("Error enviando comando a Arduino: " + e.getMessage());
+        }
+    }
+
+    public synchronized void desconectarArduino() {
+        escuchando = false;
+        if (hiloLectura != null && hiloLectura.isAlive()) {
+            hiloLectura.interrupt();
+        }
+        try {
+            if (salidaSerial != null) {
+                salidaSerial.close();
+            }
+        } catch (Exception ignored) {
+        }
+        salidaSerial = null;
+
+        if (puertoSerial != null && puertoSerial.isOpen()) {
+            puertoSerial.closePort();
+        }
+        puertoSerial = null;
+    }
+
+    @Override
+    public void close() {
+        desconectarArduino();
+    }
+
+    private void bucleEscuchaArduino() {
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(puertoSerial.getInputStream(), StandardCharsets.UTF_8))) {
+            String linea;
+            while (escuchando && (linea = reader.readLine()) != null) {
+                procesarLineaArduino(linea.trim());
+            }
+        } catch (Exception e) {
+            if (escuchando) {
+                System.err.println("Lectura serie interrumpida: " + e.getMessage());
+            }
+        }
+    }
+
+    // =====================================================
+    // RECORRIDO: DETECCION -> MEDIDAS/ESCANEO -> TIPO -> ACCION
+    // =====================================================
+
+    public DecisionElemento procesarLineaArduino(String linea) {
+        if (linea == null || linea.isEmpty()) {
+            return DecisionElemento.BUSCAR;
+        }
+
+        if (lineaListener != null) {
+            lineaListener.accept(linea);
+        }
+
+        // 1) Recibe escaneo de 3 sectores: ANALISIS;IZQ:...;CEN:...;DER:...
+        if (linea.startsWith("ANALISIS;")) {
+            double izq = extraerValorDouble(linea, "IZQ", -1.0);
+            double cen = extraerValorDouble(linea, "CEN", -1.0);
+            double der = extraerValorDouble(linea, "DER", -1.0);
+
+            CaracteristicasObjeto muestra = construirCaracteristicasDesdeBarrido(izq, cen, der);
+            double distRef = obtenerDistanciaReferenciaBarrido(izq, cen, der);
+            DecisionElemento decision = decidirDesdeBarrido(izq, cen, der, muestra);
+            aplicarAccionParaDecision(decision, distRef);
+
+            if (decisionListener != null) {
+                decisionListener.onDecision(decision, muestra, distRef, linea);
+            }
+            return decision;
+        }
+
+        // 2) Telemetria con deteccion de elemento en S1
+        if (linea.startsWith("TELEMETRIA;") && linea.contains("ELEMENTO_DETECTADO")) {
+            double s1 = extraerValorDouble(linea, "S1", -1.0);
+            if (s1 > 0 && s1 <= UMBRAL_OBJETO_CERCANO_CM) {
+                // Si viene marcado para captura puntual (eco aislado ya encuadrado), evaluar como canica;
+                // si es una deteccion sin barrido previo, tratar como obstaculo hasta confirmar escaneo.
+                boolean esCapturaDirecta = linea.contains("OBJETIVO_A_DISTANCIA_CAPTURA")
+                        || linea.contains("ELEMENTO_DETECTADO_CAPTURA");
+
+                CaracteristicasObjeto muestra = esCapturaDirecta
+                        ? CaracteristicasObjeto.canicaReferencia()
+                        : CaracteristicasObjeto.obstaculoNoCanicaReferencia();
+
+                DecisionElemento decision = resolverDecisionDesdeCaracteristicas(muestra, s1);
+                aplicarAccionParaDecision(decision, s1);
+
+                if (decisionListener != null) {
+                    decisionListener.onDecision(decision, muestra, s1, linea);
+                }
+                return decision;
+            }
+        }
+
+        return DecisionElemento.BUSCAR;
+    }
+
+    private double obtenerDistanciaReferenciaBarrido(double distIzq, double distCen, double distDer) {
+        if (distCen > 0 && distCen <= UMBRAL_PARED_SECTOR_CM) return distCen;
+        if (distIzq > 0 && distIzq <= UMBRAL_PARED_SECTOR_CM) return distIzq;
+        if (distDer > 0 && distDer <= UMBRAL_PARED_SECTOR_CM) return distDer;
+        return -1.0;
+    }
+
+    private CaracteristicasObjeto construirCaracteristicasDesdeBarrido(double distIzq, double distCen, double distDer) {
+        int sectoresOcupados = ((distIzq > 0 && distIzq <= UMBRAL_PARED_SECTOR_CM) ? 1 : 0)
+                + ((distCen > 0 && distCen <= UMBRAL_PARED_SECTOR_CM) ? 1 : 0)
+                + ((distDer > 0 && distDer <= UMBRAL_PARED_SECTOR_CM) ? 1 : 0);
+
+        // 2 o 3 sectores con obstaculo cercano = superficie ancha / pared / cargador -> NO CANICA
+        if (sectoresOcupados >= 2) {
+            return CaracteristicasObjeto.obstaculoNoCanicaReferencia();
+        }
+        if (sectoresOcupados == 1) {
+            return CaracteristicasObjeto.canicaReferencia();
+        }
+        return CaracteristicasObjeto.obstaculoNoCanicaReferencia();
+    }
+
+    public DecisionElemento decidirDesdeBarrido(double distIzq, double distCen, double distDer) {
+        return decidirDesdeBarrido(distIzq, distCen, distDer, construirCaracteristicasDesdeBarrido(distIzq, distCen, distDer));
+    }
+
+    private DecisionElemento decidirDesdeBarrido(double distIzq, double distCen, double distDer, CaracteristicasObjeto muestra) {
+        boolean cercaIzq = distIzq > 0 && distIzq <= UMBRAL_PARED_SECTOR_CM;
+        boolean cercaCen = distCen > 0 && distCen <= UMBRAL_PARED_SECTOR_CM;
+        boolean cercaDer = distDer > 0 && distDer <= UMBRAL_PARED_SECTOR_CM;
+
+        int sectoresCerca = (cercaIzq ? 1 : 0) + (cercaCen ? 1 : 0) + (cercaDer ? 1 : 0);
+
+        if (sectoresCerca >= 2) {
+            return DecisionElemento.PARED;
+        }
+
+        double distReferencia = obtenerDistanciaReferenciaBarrido(distIzq, distCen, distDer);
+        if (distReferencia <= 0) {
+            return DecisionElemento.BUSCAR;
+        }
+
+        return resolverDecisionDesdeCaracteristicas(muestra, distReferencia);
+    }
+
+    private DecisionElemento resolverDecisionDesdeCaracteristicas(CaracteristicasObjeto muestra, double distanciaCm) {
+        if (muestra == null || distanciaCm <= 0) {
+            return DecisionElemento.BUSCAR;
+        }
+
+        String etiqueta = clasificar(muestra);
+        if ("CANICA".equals(etiqueta) && distanciaCm <= UMBRAL_OBJETO_CERCANO_CM) {
+            if (distanciaCm <= DISTANCIA_CAPTURA_MAX_CM) {
+                return DecisionElemento.CANICA;
+            }
+            return DecisionElemento.APROXIMAR;
+        }
+
+        return DecisionElemento.PARED;
+    }
+
+    private synchronized void aplicarAccionParaDecision(DecisionElemento decision, double distanciaCm) {
+        long ahora = System.currentTimeMillis();
+        boolean esPrioritaria = (decision == DecisionElemento.CANICA || decision == DecisionElemento.PARED);
+
+        if (!esPrioritaria && decision == ultimaDecisionEnviada && (ahora - ultimoEnvioComandoMs < COOLDOWN_COMANDO_MS)) {
+            return;
+        }
+        if (decision == DecisionElemento.PARED && ultimaDecisionEnviada == DecisionElemento.PARED
+                && (ahora - ultimoEnvioComandoMs < COOLDOWN_COMANDO_MS * 2)) {
+            return;
+        }
+
+        ultimaDecisionEnviada = decision;
+        ultimoEnvioComandoMs = ahora;
+
+        switch (decision) {
+            case CANICA:
+                enviarComandoArduino("CMD:CAPTURAR_CANICA");
+                break;
+            case APROXIMAR:
+                enviarComandoArduino("CMD:APROXIMAR");
+                break;
+            case PARED:
+                enviarComandoArduino("CMD:ESQUIVAR_PARED");
+                break;
+            case BUSCAR:
+            default:
+                enviarComandoArduino("CMD:BUSCAR");
+                break;
+        }
+        System.out.printf(Locale.US, "Clasificador -> %s (dist=%.1f cm)%n", decision, distanciaCm);
+    }
+
+    private double extraerValorDouble(String trama, String clave, double porDefecto) {
+        String patron = clave + ":";
+        int idx = trama.indexOf(patron);
+        if (idx < 0) {
+            return porDefecto;
+        }
+        int inicio = idx + patron.length();
+        int fin = trama.indexOf(';', inicio);
+        String token = (fin >= 0) ? trama.substring(inicio, fin) : trama.substring(inicio);
+        try {
+            return Double.parseDouble(token.trim());
+        } catch (NumberFormatException e) {
+            return porDefecto;
+        }
+    }
+
+    // =====================================================
+    // INICIALIZAR Y ENTRENAR RED NEURONAL
     // =====================================================
 
     private void inicializarRed() {
@@ -45,27 +391,18 @@ public class ClasificadorCanica {
                 NeuralNetwork<?> cargada = NeuralNetwork.load(ARCHIVO_RED);
                 if (cargada != null && cargada.getInputsCount() == 4 && cargada.getOutputsCount() == 2) {
                     this.redNeuronal = cargada;
-                    System.out.println("Red neuronal cargada correctamente desde " + ARCHIVO_RED + ".");
                     return;
                 }
-            } catch (Exception e) {
-                System.out.println("No se pudo cargar la red neuronal (" + e.getMessage() + "). Se entrenará una nueva.");
+            } catch (Exception ignored) {
             }
         }
 
         entrenarRed();
     }
 
-    // =====================================================
-    // ENTRENAR RED
-    // =====================================================
-
     private void entrenarRed() {
-        System.out.println("Entrenando red neuronal de clasificación de canicas...");
-
         DataSet conjuntoEntrenamiento = new DataSet(4, 2);
 
-        // CANICAS: tamaño intermedio (~15-23), peso moderado, alta redondez y densidad
         agregarCanica(conjuntoEntrenamiento, 16.0, 4.5, 0.97, 0.95);
         agregarCanica(conjuntoEntrenamiento, 18.0, 5.2, 0.99, 0.96);
         agregarCanica(conjuntoEntrenamiento, 20.0, 6.1, 0.98, 0.94);
@@ -76,7 +413,6 @@ public class ClasificadorCanica {
         agregarCanica(conjuntoEntrenamiento, 17.0, 4.2, 0.96, 0.94);
         agregarCanica(conjuntoEntrenamiento, 21.0, 6.8, 0.98, 0.96);
 
-        // NO CANICAS: objetos muy chicos/grandes, baja redondez o combinaciones atípicas
         agregarNoCanica(conjuntoEntrenamiento, 5.0, 1.0, 0.60, 0.30);
         agregarNoCanica(conjuntoEntrenamiento, 30.0, 15.0, 0.70, 0.50);
         agregarNoCanica(conjuntoEntrenamiento, 10.0, 12.0, 0.55, 0.40);
@@ -99,24 +435,12 @@ public class ClasificadorCanica {
         mlp.learn(conjuntoEntrenamiento);
 
         this.redNeuronal = mlp;
-        System.out.printf(
-                Locale.US,
-                "Entrenamiento finalizado (iteraciones: %d, error total: %.5f).%n",
-                regla.getCurrentIteration(),
-                regla.getTotalNetworkError()
-        );
 
         try {
             redNeuronal.save(ARCHIVO_RED);
-            System.out.println("Red neuronal guardada en: " + ARCHIVO_RED);
-        } catch (Exception e) {
-            System.out.println("Error guardando la red: " + e.getMessage());
+        } catch (Exception ignored) {
         }
     }
-
-    // =====================================================
-    // NORMALIZACIÓN Y CARGA DE MUESTRAS
-    // =====================================================
 
     private double[] normalizarEntradas(double diametro, double peso, double redondez, double densidad) {
         return new double[]{
@@ -153,10 +477,6 @@ public class ClasificadorCanica {
     private void agregarNoCanica(DataSet conjunto, double diametro, double peso, double redondez, double densidad) {
         conjunto.add(normalizarEntradas(diametro, peso, redondez, densidad), new double[]{0.0, 1.0});
     }
-
-    // =====================================================
-    // CLASIFICAR Y OBTENER SALIDA
-    // =====================================================
 
     public synchronized String clasificar(CaracteristicasObjeto objeto) {
         double[] salida = obtenerSalida(objeto);
