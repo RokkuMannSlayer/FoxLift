@@ -1,0 +1,1 @@
+ID: 1 | Fecha: 02/12/2026 | Hora: 19:01:20 | Distancia: 4.00 cm | Estado: OBJETO DETECTADO | Clasificacion: CANICA_CAPTURADA [S1 | SEGURA_CONFIRMADA]

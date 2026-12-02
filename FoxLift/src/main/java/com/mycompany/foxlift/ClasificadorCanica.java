@@ -43,11 +43,11 @@ public class ClasificadorCanica implements AutoCloseable {
     private static final double MIN_DENSIDAD = 0.0;
     private static final double MAX_DENSIDAD = 2.0;
 
-    // Umbrales de distancia (rango estricto de captura: 3 a 7 cm)
-    private static final double DISTANCIA_CAPTURA_MIN_CM = 3.0;
-    private static final double DISTANCIA_CAPTURA_MAX_CM = 7.0;
-    private static final double UMBRAL_OBJETO_CERCANO_CM = 28.0;
-    private static final double UMBRAL_PARED_SECTOR_CM   = 28.0;
+    // Umbrales alineados con el sketch de Arduino (alcance 34 cm, captura/freno 4 a 9 cm)
+    private static final double DISTANCIA_CAPTURA_MIN_CM = 4.0;
+    private static final double DISTANCIA_CAPTURA_MAX_CM = 9.0;
+    private static final double UMBRAL_OBJETO_CERCANO_CM = 34.0;
+    private static final double UMBRAL_PARED_SECTOR_CM   = 34.0;
     private static final double UMBRAL_CONFIANZA_MINIMA  = 0.55;
     private static final long   COOLDOWN_COMANDO_MS      = 500L;
 
@@ -253,6 +253,12 @@ public class ClasificadorCanica implements AutoCloseable {
             modoAutonomoActivo = true;
             return DecisionElemento.BUSCAR;
         }
+        if (linea.startsWith("REGISTRO;") || linea.startsWith("EVENTO;CAPTURA;")) {
+            synchronized (this) {
+                ultimaDecisionEnviada = null;
+            }
+            return DecisionElemento.BUSCAR;
+        }
 
         if (linea.startsWith("ANALISIS;")) {
             double izq = extraerValorDouble(linea, "IZQ", -1.0);
@@ -270,7 +276,7 @@ public class ClasificadorCanica implements AutoCloseable {
             return decision;
         }
 
-        if (linea.startsWith("TELEMETRIA;") && linea.contains("ELEMENTO_DETECTADO")) {
+        if (linea.startsWith("TELEMETRIA;") && (linea.contains("ELEMENTO_DETECTADO") || linea.contains("FRENO_GARRA_Y_CAPTURA"))) {
             double s1 = extraerValorDouble(linea, "S1", -1.0);
             if (s1 > 0 && s1 <= UMBRAL_OBJETO_CERCANO_CM) {
                 boolean enRangoCaptura = s1 >= DISTANCIA_CAPTURA_MIN_CM && s1 <= DISTANCIA_CAPTURA_MAX_CM;
